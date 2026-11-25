@@ -1,0 +1,85 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function rolesPath() { return /databases/$(database)/documents/config/roles; }
+    function hasRoles() { return exists(rolesPath()); }
+    function isOwner() { return signedIn() && hasRoles() && get(rolesPath()).data.owner == uid(); }
+    function memberPath() { return /databases/$(database)/documents/members/$(uid()); }
+    function isMember() { return signedIn() && exists(memberPath()) && get(memberPath()).data.get('active', true) != false; }
+    function isAdmin() { return isOwner() || (signedIn() && hasRoles() && uid() in get(rolesPath()).data.get('admins', []) && isMember()); }
+    function ownerUid() { return hasRoles() ? get(rolesPath()).data.owner : ''; }
+    function okDate(id, d) { return d.date is string && d.date.size() == 10 && id == d.staffId + '_' + d.date && d.month == d.date[0:7]; }
+
+    // オーナーと管理者の一覧（オーナーだけが変更できる）
+    match /config/roles {
+      allow read: if signedIn();
+      allow create: if signedIn() && !hasRoles()
+                    && request.auth.token.email == 'ishiishi6492@gmail.com'
+                    && request.resource.data.owner == uid();
+      allow update: if isOwner() && request.resource.data.owner == resource.data.owner;
+      allow delete: if false;
+    }
+
+    // 施設の担当者の役職の一覧（メンバーは見られる。追加は管理者・オーナー）
+    match /config/facRoles {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+
+    // メンバー（アカウント）
+    match /members/{id} {
+      allow get: if signedIn() && (id == uid() || isMember());
+      allow list: if isMember();
+      allow create: if isAdmin();
+      allow delete: if isAdmin() && id != ownerUid();
+      allow update: if (isAdmin() && (isOwner() || id != ownerUid()))
+                    || (id == uid() && isMember() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']));
+    }
+
+    // 施設・患者（施術者も本部も使う）
+    match /facilities/{id} { allow read, write: if isMember(); }
+    match /patients/{id}   { allow read, write: if isMember(); }
+
+    // 日報：施術者は自分の分だけ、本部はすべて
+    match /reports/{id} {
+      allow get:    if isAdmin() || (isMember() && id.matches(uid() + '_.*'));
+      allow list:   if isAdmin() || (isMember() && resource.data.staffId == uid());
+      allow create: if isAdmin() || (isMember() && request.resource.data.staffId == uid() && okDate(id, request.resource.data));
+      allow update: if isAdmin() || (isMember() && resource.data.staffId == uid() && request.resource.data.staffId == uid() && okDate(id, request.resource.data));
+      allow delete: if isAdmin() || (isMember() && resource.data.staffId == uid());
+    }
+
+    // 本部への報告：施術者は自分の「報告済み」だけ変えられる（本部の受領欄は変えられない）
+    match /confirms/{id} {
+      allow read:   if isAdmin() || (isMember() && resource.data.staffId == uid());
+      allow create: if isAdmin() || (isMember() && request.resource.data.staffId == uid()
+                                      && id == uid() + '_' + request.resource.data.month
+                                      && request.resource.data.get('adminOk', false) == false
+                                      && request.resource.data.get('adminAt', null) == null
+                                      && request.resource.data.get('adminName', null) == null);
+      allow update: if isAdmin() || (isMember() && resource.data.staffId == uid() && request.resource.data.staffId == uid()
+                        && request.resource.data.get('adminOk', null) == resource.data.get('adminOk', null)
+                        && request.resource.data.get('adminAt', null) == resource.data.get('adminAt', null)
+                        && request.resource.data.get('adminName', null) == resource.data.get('adminName', null));
+      allow delete: if isAdmin();
+    }
+
+    // 本部だけ
+    match /stores/{id}   { allow read: if isMember(); allow write: if isAdmin(); }
+    match /settings/{id} { allow read, write: if isAdmin(); }
+    match /receipts/{id} { allow read, write: if isAdmin(); }
+    match /treatmentRecords/{id} { allow read, write: if isMember(); }
+    match /memos/{id} {
+      allow read, update, delete: if isMember() && resource.data.createdBy == request.auth.uid;
+      allow create: if isMember() && request.resource.data.createdBy == request.auth.uid;
+    }
+    match /notices/{id} { allow read: if isMember(); allow write: if isAdmin(); }
+    match /consentScans/{id} { allow read, write: if isMember(); }
+    match /clinics/{id} { allow read: if isMember(); allow write: if isAdmin(); }
+    match /pl/{id}       { allow read, write: if isAdmin(); }
+    match /sales/{id}    { allow read, write: if isAdmin(); }
+    match /salesTargets/{id} { allow read, write: if isMember(); }
+  }
+}

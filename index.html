@@ -263,8 +263,17 @@ const S = {
   loaded:{members:false,facilities:false,patients:false},
 };
 const LOCAL_OWNER = !(window.__STAFF__||window.__SALES__||window.__ADMIN__);
-const isSalesId = id => !!S.members?.[id]?.sales && (S.admins||[]).includes(id);
-const isAdminId = id => (id===S.uid && S.isOwner) || (S.admins||[]).includes(id);
+/* 役割：施術者／管理者（admins）／本部（hq・複数人可）。最初の本部（owner）は固定で全権限。
+   以前の「営業」（members.sales）は本部に統合：最初の本部がログインしたときに自動で本部へ切り替える */
+const isLegacySalesId = id => !!S.members?.[id]?.sales && (S.admins||[]).includes(id) && !(S.roles?.hq||[]).includes(id);
+const isHqId = id => isOwnerId(id) || (S.roles?.hq||[]).includes(id) || isLegacySalesId(id);
+const isHq = () => isHqId(S.uid);
+const HQ_TABS = [["collect","報告回収"],["month","月間確認"],["receipt","レセプト"],["pl","売上・PL"],["sales","営業"],["settings","設定"]];
+const HQ_ALL = HQ_TABS.map(t=>t[0]);
+const hqPermsOf = id => isOwnerId(id) ? HQ_ALL : (Array.isArray(S.roles?.hqPerms?.[id]) ? S.roles.hqPerms[id] : HQ_ALL);
+const hqHomeOf = id => S.roles?.hqHome?.[id] || (isLegacySalesId(id) ? "sales" : "");
+const hqCan = tab => !isHq() || hqPermsOf(S.uid).includes(tab);
+const isAdminId = id => isHqId(id) || (S.admins||[]).includes(id);
 const isAdmin = () => isAdminId(S.uid);
 const facName = id => id===HOME_ID ? HOME_NAME : (S.facilities[id]?.name || "（削除された施設）");
 const facList = () => [{id:HOME_ID,name:HOME_NAME,order:-1}, ...Object.entries(S.facilities).map(([id,f])=>({id,...f}))
@@ -277,9 +286,9 @@ const patientsOf = fid => Object.entries(S.patients).map(([id,p])=>({id,...p})).
 const yomi = p => (p.kana||p.name||"").normalize("NFKC").replace(/[\u30a1-\u30f6]/g, c=>String.fromCharCode(c.charCodeAt(0)-0x60));
 /* 管理者（店舗）は自分の店舗の施術者だけ。本部・営業は全員。管理者は自分も施術者として数える */
 const isOwnerId = id => id===S.roles?.owner || (id===S.uid && S.isOwner);
-const storeScoped = () => isAdmin() && !S.isOwner && !isSalesId(S.uid);
+const storeScoped = () => isAdmin() && !isHq();
 const scopeStaff = list => storeScoped() ? list.filter(m => !!S.me?.storeId && m.storeId===S.me.storeId) : list;
-const staffList = () => Object.entries(S.members).map(([id,m])=>({id,...m})).filter(m=>!isOwnerId(m.id) && !isSalesId(m.id)).sort((a,b)=>memOrd(a)-memOrd(b)||a.name.localeCompare(b.name,"ja"));
+const staffList = () => Object.entries(S.members).map(([id,m])=>({id,...m})).filter(m=>!isHqId(m.id)).sort((a,b)=>memOrd(a)-memOrd(b)||a.name.localeCompare(b.name,"ja"));
 const memOrd = m => Number.isFinite(m?.order) ? m.order : 1e9;
 
 async function safeWrite(fn, okMsg){
@@ -324,8 +333,8 @@ const DEMO = /[?&#]demo\b/.test(location.href) || location.protocol==="file:";
 (async function boot(){
   if(DEMO){ S.db=makeLocalDB(); S.local=true; S.uid="local-user"; S.authUser={email:OWNER_EMAIL}; S.authReady=true;
     if(window.__SEED__){ const sd=window.__SEED__.data||{};
-      await S.db.doc("config/roles").set({owner:LOCAL_OWNER?S.uid:"demo-owner", admins:(window.__SALES__||window.__ADMIN__)?[S.uid]:[]});
-      await S.db.collection("members").doc(S.uid).set(window.__ADMIN__ ? {name:"テスト管理者", email:"admin@example.com", storeId:"kuise", active:true, createdAt:new Date().toISOString()} : window.__SALES__ ? {name:"テスト営業", email:"sales@example.com", storeId:"kuise", sales:true, active:true, createdAt:new Date().toISOString()} : window.__STAFF__ ? {name:"テスト施術者", email:"staff@example.com", storeId:"kuise", active:true, createdAt:new Date().toISOString()} : {name:"石井（デモ）", email:OWNER_EMAIL, active:true, createdAt:new Date().toISOString()});
+      await S.db.doc("config/roles").set({owner:LOCAL_OWNER?S.uid:"demo-owner", admins:window.__ADMIN__?[S.uid]:[], hq:window.__SALES__?[S.uid]:[], hqPerms:window.__SALES__?{[S.uid]:window.__SALES__===true?[...HQ_ALL]:window.__SALES__}:{}, hqHome:window.__SALES__?{[S.uid]:"sales"}:{}});
+      await S.db.collection("members").doc(S.uid).set(window.__ADMIN__ ? {name:"テスト管理者", email:"admin@example.com", storeId:"kuise", active:true, createdAt:new Date().toISOString()} : window.__SALES__ ? {name:"テスト本部（2人目）", email:"hq2@example.com", storeId:"", active:true, createdAt:new Date().toISOString()} : window.__STAFF__ ? {name:"テスト施術者", email:"staff@example.com", storeId:"kuise", active:true, createdAt:new Date().toISOString()} : {name:"石井（デモ）", email:OWNER_EMAIL, active:true, createdAt:new Date().toISOString()});
       for(const [c,docs] of Object.entries(sd)) for(const [id,d] of Object.entries(docs)) await S.db.collection(c).doc(id).set(d); }
     await afterLogin(); return; }
   try{
@@ -434,13 +443,14 @@ function render(){
   if(S.loadError){ app.innerHTML = shell(`<div class="center"><div><p>データを読み込めませんでした。</p><p class="muted">通信状況を確認して、ページを開き直してください。続く場合は本部に連絡してください。</p><button class="btn" data-logout="1">ログアウト</button></div></div>`); return; }
   if(!allLoaded()){ app.innerHTML = shell(`<div class="center"><div class="muted">${S.loadTimeout?"データに接続できません。通信状況を確認してください。":"読み込み中…"}</div></div>`); return; }
   if(!S.me){ app.innerHTML = shell(`<div class="center"><div class="muted">読み込み中…</div></div>`); return; }
-  startAdminData();
+  startAdminData(); migrateLegacySales();
 
   const tabs = isAdmin()
     ? [["collect","報告回収"],["news","お知らせ"],["month","月間確認"],["receipt","レセプト"],["pl","売上・PL"],["sales","営業"],["patients","施設・患者"],["memo","メモ"],["settings","設定"]]
     : [["news","お知らせ"],["daily","日報"],["month","月間確認"],["patients","施設・患者"],["memo","メモ"]];
   if(storeScoped()){ const rest=tabs.filter(t=>!["news","collect","receipt","sales"].includes(t[0])).map(t=>t[0]==="pl"?["pl","売上"]:t); tabs.length=0; tabs.push(["news","お知らせ"],["daily","日報"],["collect","報告回収"],...rest); }
-  if(isSalesId(S.uid) && !S.isOwner){ const i=tabs.findIndex(t=>t[0]==="sales"); if(i>0) tabs.unshift(tabs.splice(i,1)[0]); }
+  if(isHq() && !S.isOwner){ const pm=hqPermsOf(S.uid); for(let i=tabs.length-1;i>=0;i--) if(HQ_ALL.includes(tabs[i][0]) && !pm.includes(tabs[i][0])) tabs.splice(i,1);
+    const h=hqHomeOf(S.uid); const i=tabs.findIndex(t=>t[0]===h); if(i>0) tabs.unshift(tabs.splice(i,1)[0]); }
   if(!S.tab || !tabs.some(t=>t[0]===S.tab)) S.tab = tabs[0][0];
   if(S.tab==="daily" && S._dayKey !== S.date){ S._dayKey=S.date; loadDay(); }
   if(["month","reports","collect","receipt","pl","sales"].includes(S.tab)) subscribeMonth();
@@ -481,7 +491,7 @@ function shell(inner){
   <header class="hdr">
     <div class="logo"><img src="${LOGO}" alt=""></div>
     <h1>${esc(APP_NAME)}</h1>
-    ${me?`<div class="me"><b>${esc(me.name)}</b><span class="role-pill">${S.isOwner?"本部":isSalesId(S.uid)?"営業":isAdmin()?"管理者":"施術者"}</span></div><button class="btn sm logout" data-logout="1" title="ログアウト">ログアウト</button>`:""}
+    ${me?`<div class="me"><b>${esc(me.name)}</b><span class="role-pill">${isHq()?"本部":isAdmin()?"管理者":"施術者"}</span></div><button class="btn sm logout" data-logout="1" title="ログアウト">ログアウト</button>`:""}
   </header>${inner}`;
 }
 
@@ -829,6 +839,47 @@ async function deleteFacility(id){
   if(await safeWrite(()=>S.db.collection("facilities").doc(id).delete(), "削除しました")){ S.ptFac=HOME_ID; render(); }
 }
 /* ----- members (admin) ----- */
+/* 役割の保存：config/roles に 管理者(admins)・本部(hq)・本部ごとの権限(hqPerms)・最初に開くタブ(hqHome) を持つ */
+async function setRole(id, role, msg){
+  if(isOwnerId(id) && S.roles?.owner===id) return false;
+  const r={...(S.roles||{})}; const admins=new Set(r.admins||[]); const hq=new Set(r.hq||[]); const perms={...(r.hqPerms||{})}; const home={...(r.hqHome||{})};
+  const wasLegacy=isLegacySalesId(id);
+  admins.delete(id); hq.delete(id);
+  if(role==="admin") admins.add(id);
+  if(role==="hq"){ hq.add(id); if(!perms[id]) perms[id]=[...HQ_ALL]; if(wasLegacy && !home[id]) home[id]="sales"; }
+  else { delete perms[id]; delete home[id]; }
+  if(S.members[id]?.sales){ if(!(await safeWrite(()=>S.db.collection("members").doc(id).update({sales:false})))) return false; }
+  return await safeWrite(()=>S.db.doc("config/roles").set({...r, owner:r.owner||S.uid, admins:[...admins], hq:[...hq], hqPerms:perms, hqHome:home}), msg);
+}
+async function editHqPerms(id){
+  if(!isHq() || isOwnerId(id) || !S.members[id]) return;
+  const cur=hqPermsOf(id); const home=hqHomeOf(id);
+  const v=await formModal(`${S.members[id].name} さんの権限`, `
+    <p class="muted" style="font-size:13px;margin-top:0">使えるタブにチェックを入れてください。チェックを外したタブは、この人の画面に出なくなります。</p>
+    ${HQ_TABS.map(([k,l])=>`<label style="display:flex;align-items:center;gap:10px;padding:10px 2px;border-bottom:1px solid #e3e6ea;font-size:15px"><input type="checkbox" name="p_${k}" ${cur.includes(k)?"checked":""} style="width:20px;height:20px">${l}${k==="settings"?`<span class="muted" style="font-size:12px">（店舗・メンバー・役割と権限・料金表）</span>`:""}</label>`).join("")}
+    <p class="muted" style="font-size:12px">お知らせ・施設・患者・メモ は、全員が使えます。</p>
+    <label class="f">ログインして最初に開くタブ</label>
+    <select class="inp w" name="home"><option value="">標準（左端のタブ）</option>${HQ_TABS.map(([k,l])=>`<option value="${k}" ${home===k?"selected":""}>${l}</option>`).join("")}</select>
+    ${id===S.uid?`<p class="muted" style="font-size:12px;color:var(--warn)">自分の権限です。「設定」を外すと、自分では元に戻せなくなります。</p>`:""}`);
+  if(!v) return;
+  const list=HQ_ALL.filter(k=>v["p_"+k]);
+  const r={...(S.roles||{})}; const hq=new Set(r.hq||[]); hq.add(id); const admins=(r.admins||[]).filter(x=>x!==id);
+  const homes={...(r.hqHome||{})}; if(v.home && list.includes(v.home)) homes[id]=v.home; else delete homes[id];
+  if(S.members[id]?.sales){ if(!(await safeWrite(()=>S.db.collection("members").doc(id).update({sales:false})))) return; }
+  await safeWrite(()=>S.db.doc("config/roles").set({...r, owner:r.owner||S.uid, admins, hq:[...hq], hqPerms:{...(r.hqPerms||{}), [id]:list}, hqHome:homes}), "権限を保存しました");
+}
+/* 以前の「営業」の人を本部へ切り替える（最初の本部がログインしたときに1回だけ） */
+async function migrateLegacySales(){
+  if(S._migSales || !S.isOwner || S.local&&!window.__SEED__?.legacySales) return;
+  const ids=Object.keys(S.members||{}).filter(isLegacySalesId); if(!ids.length) return;
+  S._migSales=true;
+  try{
+    const r={...(S.roles||{})}; const hq=new Set(r.hq||[]); const perms={...(r.hqPerms||{})}; const home={...(r.hqHome||{})};
+    ids.forEach(id=>{ hq.add(id); perms[id]=perms[id]||[...HQ_ALL]; home[id]=home[id]||"sales"; });
+    await S.db.doc("config/roles").set({...r, admins:(r.admins||[]).filter(x=>!ids.includes(x)), hq:[...hq], hqPerms:perms, hqHome:home});
+    for(const id of ids) await S.db.collection("members").doc(id).update({sales:false});
+  }catch(e){ console.error(e); S._migSales=false; }
+}
 /* メンバーの並べ替え（本部だけ）：「≡」をつかんで上下に動かす */
 (function(){
   let li=null, ul=null, moved=false;
@@ -842,7 +893,7 @@ async function deleteFacility(id){
     if(!(await safeWrite(()=>Promise.all(ch.map(([id,i])=>S.db.collection("members").doc(id).update({order:i}))), "並び順を保存しました"))) render();
   };
   document.addEventListener("pointerdown", e=>{
-    const h=e.target.closest?.("[data-memdrag]"); if(!h || !S.isOwner) return;
+    const h=e.target.closest?.("[data-memdrag]"); if(!h || !isHq()) return;
     li=h.closest("li"); ul=li.parentElement; moved=false; e.preventDefault();
     try{ h.setPointerCapture(e.pointerId); }catch(_){}
     li.style.background="var(--blue-l)"; li.style.boxShadow="0 4px 14px rgba(0,0,0,.18)"; li.style.position="relative"; li.style.zIndex="2";
@@ -859,13 +910,14 @@ function membersView(){
   const all=Object.entries(S.members).map(([id,m])=>({id,...m})).sort((a,b)=>memOrd(a)-memOrd(b)||(isAdminId(b.id)-isAdminId(a.id))||a.name.localeCompare(b.name,"ja"));
   const real=all.filter(m=>!m.placeholder);
   return `<section class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">メンバー（${all.length}名）</h2>${isAdmin()?`<button class="btn pri" data-issue="1">＋ アカウントを発行</button>`:""}</div>
-    <p class="muted" style="margin-top:8px">スタッフのログイン用アカウントはここで発行します。${S.isOwner?"左の「≡」をつかんで上下に動かすと、並び順を入れ替えられます。管理者・営業にする人は右の欄で切り替えてください。":"役割を変えられるのは本部だけです。"}</p>
-    <ul class="list" id="memList">${all.map(m=>`<li data-memid="${m.id}" style="flex-wrap:wrap">${S.isOwner?`<span data-memdrag="1" title="つかんで上下に動かすと並び順が変わります" style="cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;color:#9aa3b5;font-size:20px;line-height:1;padding:8px 10px 8px 2px;margin-left:-4px">≡</span>`:""}<div class="grow" style="min-width:140px"><b style="${m.active===false?"text-decoration:line-through;color:#999":""}">${esc(m.name)}</b>${m.id===S.uid?' <span class="muted">（自分）</span>':""}${m.active===false?' <span class="badge warn">停止中</span>':""}${m.email?`<div class="muted" style="font-size:11px">${esc(m.email)}</div>`:""}</div>
+    <p class="muted" style="margin-top:8px">スタッフのログイン用アカウントはここで発行します。${isHq()?"左の「≡」をつかんで上下に動かすと、並び順を入れ替えられます。管理者・本部にする人は右の欄で切り替えてください。本部の人は「権限」で、使えるタブを選べます。":"役割を変えられるのは本部だけです。"}</p>
+    <ul class="list" id="memList">${all.map(m=>`<li data-memid="${m.id}" style="flex-wrap:wrap">${isHq()?`<span data-memdrag="1" title="つかんで上下に動かすと並び順が変わります" style="cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;color:#9aa3b5;font-size:20px;line-height:1;padding:8px 10px 8px 2px;margin-left:-4px">≡</span>`:""}<div class="grow" style="min-width:140px"><b style="${m.active===false?"text-decoration:line-through;color:#999":""}">${esc(m.name)}</b>${m.id===S.uid?' <span class="muted">（自分）</span>':""}${m.active===false?' <span class="badge warn">停止中</span>':""}${m.email?`<div class="muted" style="font-size:11px">${esc(m.email)}</div>`:""}</div>
       ${m.placeholder
-        ? `<span class="badge warn">アカウント未接続</span>${S.isOwner?`<select class="inp" data-merge="${m.id}" style="padding:5px 8px;font-size:13px"><option value="">本人のアカウントとつなぐ…</option>${real.filter(r=>!isAdminId(r.id)).map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("")}</select>`:""}`
-        : (m.id===S.uid && S.isOwner) ? `<span class="badge info">本部</span>`
-        : S.isOwner ? `<select class="inp" data-role="${m.id}" style="padding:5px 8px;font-size:13px"><option value="staff" ${!isAdminId(m.id)?"selected":""}>施術者</option><option value="admin" ${isAdminId(m.id)&&!isSalesId(m.id)?"selected":""}>管理者</option><option value="sales" ${isSalesId(m.id)?"selected":""}>営業</option></select>`
-        : `<span class="badge ${isAdminId(m.id)?"info":"ok"}">${m.id===S.roles?.owner?"本部":isSalesId(m.id)?"営業":isAdminId(m.id)?"管理者":"施術者"}</span>`}
+        ? `<span class="badge warn">アカウント未接続</span>${isHq()?`<select class="inp" data-merge="${m.id}" style="padding:5px 8px;font-size:13px"><option value="">本人のアカウントとつなぐ…</option>${real.filter(r=>!isAdminId(r.id)).map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("")}</select>`:""}`
+        : isOwnerId(m.id) ? `<span class="badge info">本部</span>`
+        : isHq() ? `<select class="inp" data-role="${m.id}" style="padding:5px 8px;font-size:13px"><option value="staff" ${!isAdminId(m.id)?"selected":""}>施術者</option><option value="admin" ${isAdminId(m.id)&&!isHqId(m.id)?"selected":""}>管理者</option><option value="hq" ${isHqId(m.id)?"selected":""}>本部</option></select>${isHqId(m.id)?`<button class="btn sm ghost" data-hqperm="${m.id}">権限</button>`:""}`
+        : `<span class="badge ${isAdminId(m.id)?"info":"ok"}">${isHqId(m.id)?"本部":isAdminId(m.id)?"管理者":"施術者"}</span>`}
+        ${isHqId(m.id)&&!isOwnerId(m.id)&&!m.placeholder?`<div class="muted" style="flex-basis:100%;font-size:11px;order:9">使えるタブ：${hqPermsOf(m.id).length===HQ_ALL.length?"すべて":(HQ_TABS.filter(t=>hqPermsOf(m.id).includes(t[0])).map(t=>t[1]).join("・")||"（なし）")}</div>`:""}
       ${!m.placeholder?`<select class="inp" data-memstore="${m.id}" style="padding:5px 8px;font-size:13px"><option value="">店舗未設定</option>${storeList().map(st=>`<option value="${st.id}" ${m.storeId===st.id?"selected":""}>${esc(st.name)}</option>`).join("")}</select>`:""}
       ${isAdmin()||m.id===S.uid?`<button class="btn sm ghost" data-renamemem="${m.id}">名前変更</button>`:""}
       ${isAdmin() && !m.placeholder && m.id!==S.uid && m.id!==S.roles?.owner ? `${m.email?`<button class="btn sm ghost" data-resetpw="${m.id}">パスワード再設定</button>`:""}<button class="btn sm ${m.active===false?"":"danger"}" data-toggleactive="${m.id}">${m.active===false?"再開":"停止"}</button>`:""}</li>`).join("")}</ul></section>`;
@@ -2374,7 +2426,7 @@ async function issueAccount(){
     <label class="f">メールアドレス（ログインID） *</label><input class="inp w" name="email" type="email" placeholder="例：sakamoto@example.com">
     <label class="f">初期パスワード（6桁の数字）</label><input class="inp w" name="password" value="${pw}" style="font-family:ui-monospace,monospace;letter-spacing:.05em">
     <div class="fgrid">
-      <div><label class="f">役割</label><select class="inp w" name="role"><option value="staff">施術者</option>${S.isOwner?`<option value="admin">管理者</option><option value="sales">営業</option>`:""}</select></div>
+      <div><label class="f">役割</label><select class="inp w" name="role"><option value="staff">施術者</option>${isHq()?`<option value="admin">管理者</option><option value="hq">本部</option>`:""}</select></div>
       <div><label class="f">店舗</label><select class="inp w" name="storeId"><option value="">未設定</option>${storeList().map(st=>`<option value="${st.id}">${esc(st.name)}</option>`).join("")}</select></div>
     </div>
     <p class="muted" style="font-size:12px">発行後、このメールアドレスと初期パスワードを本人に伝えてください。本人はログイン後「パスワード再設定」で自分のパスワードに変えられます。</p>`, "発行する");
@@ -2398,9 +2450,9 @@ async function issueAccount(){
     }
     try{ await FB.appM.deleteApp(sec); }catch(_){}
   }
-  const ok = await safeWrite(()=>S.db.collection("members").doc(newUid).set({name:v.name, email:v.email, storeId:v.storeId||"", active:true, ...(v.role==="sales"&&S.isOwner?{sales:true}:{}), createdAt:new Date().toISOString(), createdBy:S.uid}));
+  const ok = await safeWrite(()=>S.db.collection("members").doc(newUid).set({name:v.name, email:v.email, storeId:v.storeId||"", active:true, createdAt:new Date().toISOString(), createdBy:S.uid}));
   if(!ok) return;
-  if((v.role==="admin"||v.role==="sales") && S.isOwner){ const set=new Set(S.admins||[]); set.add(newUid); await safeWrite(()=>S.db.doc("config/roles").set({...(S.roles||{}), owner:S.roles?.owner||S.uid, admins:[...set]})); }
+  if((v.role==="admin"||v.role==="hq") && isHq()) await setRole(newUid, v.role, "");
   const url = location.href.split("#")[0].split("?")[0];
   const text = `${APP_NAME} のアカウントです\nURL：${url}\nメール：${v.email}\n初期パスワード：${v.password}\n※ログイン後、パスワードを変更してください。`;
   const bg=document.createElement("div"); bg.className="modal-bg";
@@ -2514,6 +2566,7 @@ document.addEventListener("click", async e=>{
   if(ds.editsale!==undefined){ editSale(ds.editsale, ds.tname ? {targetName:ds.tname, targetType:ds.ttype||SALES_TARGET[0]} : null); return; }
   if(ds.edittarget!==undefined){ editTarget(ds.edittarget, ds.tname ? {name:ds.tname, type:ds.ttype||""} : null); return; }
   if(ds.ssopen){ const y=window.scrollY; S.ssOpen = S.ssOpen===ds.ssopen ? null : ds.ssopen; render(); window.scrollTo(0,y); return; }
+  if(ds.hqperm){ editHqPerms(ds.hqperm); return; }
   if(ds.slopen){ const y=window.scrollY; S.slOpen = S.slOpen===ds.slopen ? null : ds.slopen; render(); window.scrollTo(0,y); return; }
   if(ds.saledone){ await safeWrite(()=>S.db.collection("sales").doc(ds.saledone).update({nextDone:true}), "済みにしました"); return; }
   if(ds.receive){ receiveStaff(ds.receive); return; }
@@ -2604,12 +2657,10 @@ document.addEventListener("change", async e=>{
   if(t.id==="monthStaff"){ S.monthStaff=t.value; render(); return; }
   if(t.dataset.movept){ await safeWrite(()=>S.db.collection("patients").doc(t.dataset.movept).update({facilityId:t.value}), `${facName(t.value)} に移動しました`); return; }
   if(t.dataset.role){
-    if(!S.isOwner) return;
-    const id=t.dataset.role; const set=new Set(S.admins||[]);
-    t.value==="staff" ? set.delete(id) : set.add(id);
-    const ok0 = await safeWrite(()=>S.db.collection("members").doc(id).update({sales: t.value==="sales"}));
-    if(!ok0) return;
-    await safeWrite(()=>S.db.doc("config/roles").set({...(S.roles||{}), owner:S.roles?.owner||S.uid, admins:[...set]}), "役割を変更しました"); return;
+    if(!isHq()) return;
+    const id=t.dataset.role;
+    if(id===S.uid && t.value!=="hq"){ const ok=await modal({title:"自分を本部から外しますか？", body:"外すと、自分では本部に戻せなくなります。", ok:"外す", danger:true}); if(!ok){ render(); return; } }
+    await setRole(id, t.value, "役割を変更しました"); return;
   }
   if(t.dataset.merge){
     const from=t.dataset.merge, to=t.value; if(!to) return;

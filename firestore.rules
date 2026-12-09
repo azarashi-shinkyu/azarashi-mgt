@@ -8,17 +8,19 @@ service cloud.firestore {
     function isOwner() { return signedIn() && hasRoles() && get(rolesPath()).data.owner == uid(); }
     function memberPath() { return /databases/$(database)/documents/members/$(uid()); }
     function isMember() { return signedIn() && exists(memberPath()) && get(memberPath()).data.get('active', true) != false; }
-    function isAdmin() { return isOwner() || (signedIn() && hasRoles() && uid() in get(rolesPath()).data.get('admins', []) && isMember()); }
+    // 本部（複数人可）。最初の本部（owner）とは別に、config/roles の hq に入っている人
+    function isHq() { return isOwner() || (signedIn() && hasRoles() && uid() in get(rolesPath()).data.get('hq', []) && isMember()); }
+    function isAdmin() { return isHq() || (signedIn() && hasRoles() && uid() in get(rolesPath()).data.get('admins', []) && isMember()); }
     function ownerUid() { return hasRoles() ? get(rolesPath()).data.owner : ''; }
     function okDate(id, d) { return d.date is string && d.date.size() == 10 && id == d.staffId + '_' + d.date && d.month == d.date[0:7]; }
 
-    // オーナーと管理者の一覧（オーナーだけが変更できる）
+    // 本部・管理者の一覧と、本部ごとの権限（本部の人が変更できる。最初の本部は付け替えできない）
     match /config/roles {
       allow read: if signedIn();
       allow create: if signedIn() && !hasRoles()
                     && request.auth.token.email == 'ishiishi6492@gmail.com'
                     && request.resource.data.owner == uid();
-      allow update: if isOwner() && request.resource.data.owner == resource.data.owner;
+      allow update: if isHq() && request.resource.data.owner == resource.data.owner;
       allow delete: if false;
     }
 

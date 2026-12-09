@@ -279,7 +279,8 @@ const yomi = p => (p.kana||p.name||"").normalize("NFKC").replace(/[\u30a1-\u30f6
 const isOwnerId = id => id===S.roles?.owner || (id===S.uid && S.isOwner);
 const storeScoped = () => isAdmin() && !S.isOwner && !isSalesId(S.uid);
 const scopeStaff = list => storeScoped() ? list.filter(m => !!S.me?.storeId && m.storeId===S.me.storeId) : list;
-const staffList = () => Object.entries(S.members).map(([id,m])=>({id,...m})).filter(m=>!isOwnerId(m.id) && !isSalesId(m.id)).sort((a,b)=>a.name.localeCompare(b.name,"ja"));
+const staffList = () => Object.entries(S.members).map(([id,m])=>({id,...m})).filter(m=>!isOwnerId(m.id) && !isSalesId(m.id)).sort((a,b)=>memOrd(a)-memOrd(b)||a.name.localeCompare(b.name,"ja"));
+const memOrd = m => Number.isFinite(m?.order) ? m.order : 1e9;
 
 async function safeWrite(fn, okMsg){
   try { await fn(); if(okMsg) toast(okMsg); return true; }
@@ -828,12 +829,38 @@ async function deleteFacility(id){
   if(await safeWrite(()=>S.db.collection("facilities").doc(id).delete(), "削除しました")){ S.ptFac=HOME_ID; render(); }
 }
 /* ----- members (admin) ----- */
+/* メンバーの並べ替え（本部だけ）：「≡」をつかんで上下に動かす */
+(function(){
+  let li=null, ul=null, moved=false;
+  const end = async ()=>{
+    if(!li) return; const u=ul, did=moved; li.style.background=""; li.style.boxShadow=""; li.style.position=""; li.style.zIndex=""; li=null; ul=null; moved=false;
+    if(!did) return;
+    const ids=[...u.querySelectorAll(":scope > li[data-memid]")].map(e=>e.dataset.memid);
+    const ch=ids.map((id,i)=>[id,i]).filter(([id,i])=>S.members[id] && S.members[id].order!==i);
+    if(!ch.length) return;
+    ch.forEach(([id,i])=>{ S.members[id]={...S.members[id],order:i}; });
+    if(!(await safeWrite(()=>Promise.all(ch.map(([id,i])=>S.db.collection("members").doc(id).update({order:i}))), "並び順を保存しました"))) render();
+  };
+  document.addEventListener("pointerdown", e=>{
+    const h=e.target.closest?.("[data-memdrag]"); if(!h || !S.isOwner) return;
+    li=h.closest("li"); ul=li.parentElement; moved=false; e.preventDefault();
+    try{ h.setPointerCapture(e.pointerId); }catch(_){}
+    li.style.background="var(--blue-l)"; li.style.boxShadow="0 4px 14px rgba(0,0,0,.18)"; li.style.position="relative"; li.style.zIndex="2";
+  });
+  document.addEventListener("pointermove", e=>{
+    if(!li) return; e.preventDefault();
+    const prev=li.previousElementSibling, next=li.nextElementSibling;
+    if(prev){ const r=prev.getBoundingClientRect(); if(e.clientY < r.top + r.height/2){ ul.insertBefore(li, prev); moved=true; return; } }
+    if(next){ const r=next.getBoundingClientRect(); if(e.clientY > r.top + r.height/2){ ul.insertBefore(next, li); moved=true; } }
+  }, {passive:false});
+  document.addEventListener("pointerup", end); document.addEventListener("pointercancel", end);
+})();
 function membersView(){
-  const all=Object.entries(S.members).map(([id,m])=>({id,...m})).sort((a,b)=>(isAdminId(b.id)-isAdminId(a.id))||a.name.localeCompare(b.name,"ja"));
+  const all=Object.entries(S.members).map(([id,m])=>({id,...m})).sort((a,b)=>memOrd(a)-memOrd(b)||(isAdminId(b.id)-isAdminId(a.id))||a.name.localeCompare(b.name,"ja"));
   const real=all.filter(m=>!m.placeholder);
   return `<section class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">メンバー（${all.length}名）</h2>${isAdmin()?`<button class="btn pri" data-issue="1">＋ アカウントを発行</button>`:""}</div>
-    <p class="muted" style="margin-top:8px">スタッフのログイン用アカウントはここで発行します。${S.isOwner?"管理者・営業にする人は右の欄で切り替えてください。":"役割を変えられるのは本部だけです。"}</p>
-    <ul class="list">${all.map(m=>`<li style="flex-wrap:wrap"><div class="grow" style="min-width:140px"><b style="${m.active===false?"text-decoration:line-through;color:#999":""}">${esc(m.name)}</b>${m.id===S.uid?' <span class="muted">（自分）</span>':""}${m.active===false?' <span class="badge warn">停止中</span>':""}${m.email?`<div class="muted" style="font-size:11px">${esc(m.email)}</div>`:""}</div>
+    <p class="muted" style="margin-top:8px">スタッフのログイン用アカウントはここで発行します。${S.isOwner?"左の「≡」をつかんで上下に動かすと、並び順を入れ替えられます。管理者・営業にする人は右の欄で切り替えてください。":"役割を変えられるのは本部だけです。"}</p>
+    <ul class="list" id="memList">${all.map(m=>`<li data-memid="${m.id}" style="flex-wrap:wrap">${S.isOwner?`<span data-memdrag="1" title="つかんで上下に動かすと並び順が変わります" style="cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;color:#9aa3b5;font-size:20px;line-height:1;padding:8px 10px 8px 2px;margin-left:-4px">≡</span>`:""}<div class="grow" style="min-width:140px"><b style="${m.active===false?"text-decoration:line-through;color:#999":""}">${esc(m.name)}</b>${m.id===S.uid?' <span class="muted">（自分）</span>':""}${m.active===false?' <span class="badge warn">停止中</span>':""}${m.email?`<div class="muted" style="font-size:11px">${esc(m.email)}</div>`:""}</div>
       ${m.placeholder
         ? `<span class="badge warn">アカウント未接続</span>${S.isOwner?`<select class="inp" data-merge="${m.id}" style="padding:5px 8px;font-size:13px"><option value="">本人のアカウントとつなぐ…</option>${real.filter(r=>!isAdminId(r.id)).map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("")}</select>`:""}`
         : (m.id===S.uid && S.isOwner) ? `<span class="badge info">本部</span>`
@@ -1745,26 +1772,47 @@ ${pages}
 /* ----- 売上・PL ----- */
 /* 管理者（店舗）用：自店舗の売上と、所属施術者ごとの売上 */
 function storeSalesView(){
-  const staff = scopeStaff(staffList()); const ids=new Set(staff.map(m=>m.id));
-  const rows = computeMonth().filter(o=>ids.has(o.staffId)).map(o=>{ const rc=S.receipts[`${o.pid}_${S.month}`]; const c=rc?.confirmedAt?rc:null;
+  const myStore = S.me?.storeId || "";
+  const allStaff = staffList();
+  const allRows = computeMonth().map(o=>{ const rc=S.receipts[`${o.pid}_${S.month}`]; const c=rc?.confirmedAt?rc:null;
     return {staffId:o.staffId, total:c?c.total:o.total, burden:c?c.burden:o.burden, claim:c?c.claim:o.claim, days:c?c.days:o.days.length, confirmed:!!c}; });
   const agg = xs => xs.reduce((a,x)=>({total:a.total+(Number(x.total)||0),burden:a.burden+(Number(x.burden)||0),claim:a.claim+(Number(x.claim)||0),days:a.days+(Number(x.days)||0),n:a.n+1}),{total:0,burden:0,claim:0,days:0,n:0});
-  const all = agg(rows); const allConfirmed = rows.length>0 && rows.every(r=>r.confirmed);
   const line = (name, a, cls="") => `<tr class="${cls}"><td class="lb">${name}</td><td>${yen(a.total)}</td><td>${yen(a.claim)}</td><td>${yen(a.burden)}</td><td>${a.n}</td><td>${a.days}</td></tr>`;
+  const table = (st, rs) => `<div style="overflow-x:auto"><table class="pl">
+    <thead><tr><th class="lb">${jpMonth(S.month)}</th><th>売上</th><th>保険請求額</th><th>患者負担金</th><th>患者数</th><th>施術日数</th></tr></thead>
+    <tbody>
+      ${st.map(m=>line(esc(m.name), agg(rs.filter(r=>r.staffId===m.id)))).join("")}
+      ${line("店舗合計", agg(rs), "strong")}
+    </tbody></table></div>`;
+  const staff = scopeStaff(allStaff); const ids=new Set(staff.map(m=>m.id));
+  const rows = allRows.filter(r=>ids.has(r.staffId));
+  const all = agg(rows); const allConfirmed = allRows.length>0 && allRows.every(r=>r.confirmed);
+  /* 他の店舗：一覧から開いて見られる（自店舗がメイン） */
+  const others = [...storeList().filter(s=>s.id!==myStore).map(s=>({key:s.id, name:s.name, st:allStaff.filter(m=>m.storeId===s.id)})),
+                  {key:"_none", name:"店舗未設定", st:allStaff.filter(m=>!m.storeId || !S.stores?.[m.storeId])}]
+    .map(g=>{ const gi=new Set(g.st.map(m=>m.id)); return {...g, rs:allRows.filter(r=>gi.has(r.staffId))}; })
+    .filter(g=>g.key!=="_none" || g.st.length);
+  const otherHtml = others.length ? `<section class="card" style="margin-top:14px"><h3 style="margin:0 0 6px">他の店舗</h3>
+    <ul class="list">${others.map(g=>{ const a=agg(g.rs); const open=S.ssOpen===g.key;
+      return `<li style="flex-wrap:wrap;align-items:center;border-bottom:1px solid #e3e6ea">
+        <button type="button" data-ssopen="${esc(g.key)}" style="all:unset;cursor:pointer;flex:1;min-width:0;display:flex;align-items:center;gap:8px">
+          <div style="flex:1;min-width:0"><b>${esc(g.name)}</b>
+            <div class="muted" style="font-size:12px;margin-top:2px">施術者 ${g.st.length}名・患者 ${a.n}名・施術 ${a.days}日</div></div>
+          <div style="text-align:right;white-space:nowrap"><b>${yen(a.total)}</b><small>円</small></div>
+          <span class="muted" style="font-size:12px;width:1em;text-align:center">${open?"▲":"▼"}</span>
+        </button>
+        ${open?`<div style="flex:0 0 100%;min-width:0;max-width:100%;margin-top:8px">${g.st.length?table(g.st,g.rs):`<div class="muted" style="font-size:13px">この店舗の施術者はいません。</div>`}</div>`:""}
+      </li>`; }).join("")}</ul></section>` : "";
   return `${monthBar()}
   <div class="stats">
-    <div class="stat"><div class="k">${esc(storeName(S.me?.storeId))} 売上</div><div class="v">${yen(all.total)}<small>円</small></div></div>
+    <div class="stat"><div class="k">${esc(storeName(myStore))} 売上</div><div class="v">${yen(all.total)}<small>円</small></div></div>
     <div class="stat"><div class="k">患者数</div><div class="v">${all.n}<small>名</small></div></div>
     <div class="stat"><div class="k">施術日数（延べ）</div><div class="v">${all.days}<small>日</small></div></div>
   </div>
-  ${allConfirmed||!rows.length?"":`<div class="banner" style="border-radius:12px;margin-bottom:12px">レセプトが確定していない分は、報告からの見込み額で表示しています。</div>`}
+  ${allConfirmed||!allRows.length?"":`<div class="banner" style="border-radius:12px;margin-bottom:12px">レセプトが確定していない分は、報告からの見込み額で表示しています。</div>`}
   ${!staff.length?`<div class="empty">担当の店舗に施術者がいません。本部に、設定 ▸ メンバーで店舗を割り当ててもらってください。</div>`:`
-  <section class="card" style="padding:0;overflow:hidden"><div style="overflow-x:auto"><table class="pl">
-    <thead><tr><th class="lb">${jpMonth(S.month)}</th><th>売上</th><th>保険請求額</th><th>患者負担金</th><th>患者数</th><th>施術日数</th></tr></thead>
-    <tbody>
-      ${staff.map(m=>line(esc(m.name), agg(rows.filter(r=>r.staffId===m.id)))).join("")}
-      ${line("店舗合計", all, "strong")}
-    </tbody></table></div></section>`}
+  <section class="card" style="padding:0;overflow:hidden">${table(staff, rows)}</section>`}
+  ${otherHtml}
   <div class="legend">売上は療養費の合計（保険請求額＋患者負担金）です。患者ごとに、主に担当した施術者の売上として数えています。</div>`;
 }
 function plView(){
@@ -2465,6 +2513,7 @@ document.addEventListener("click", async e=>{
   if(ds.backup){ exportBackup(); return; }
   if(ds.editsale!==undefined){ editSale(ds.editsale, ds.tname ? {targetName:ds.tname, targetType:ds.ttype||SALES_TARGET[0]} : null); return; }
   if(ds.edittarget!==undefined){ editTarget(ds.edittarget, ds.tname ? {name:ds.tname, type:ds.ttype||""} : null); return; }
+  if(ds.ssopen){ const y=window.scrollY; S.ssOpen = S.ssOpen===ds.ssopen ? null : ds.ssopen; render(); window.scrollTo(0,y); return; }
   if(ds.slopen){ const y=window.scrollY; S.slOpen = S.slOpen===ds.slopen ? null : ds.slopen; render(); window.scrollTo(0,y); return; }
   if(ds.saledone){ await safeWrite(()=>S.db.collection("sales").doc(ds.saledone).update({nextDone:true}), "済みにしました"); return; }
   if(ds.receive){ receiveStaff(ds.receive); return; }

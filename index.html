@@ -1419,9 +1419,9 @@ function noticesHtml(){
         ${url||n.file?`<div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
           ${url?`<a class="btn sm ghost" href="${esc(url)}" target="_blank" rel="noopener" style="text-decoration:none">🔗 ${esc(n.linkLabel||"リンクを開く")}</a>`:""}
           ${n.file?`<button class="btn sm ghost" data-noticefile="${n.id}">📄 ${esc(n.file.name||"PDF")}</button>`:""}</div>`:""}
-        <div class="muted" style="font-size:11px;margin-top:6px">${esc(String(n.createdAt||"").slice(0,10))}${n.expiresAt?`　表示期限：${esc(n.expiresAt)}`:(hq?"　表示期限：なし":"")}</div>
+        <div class="muted" style="font-size:11px;margin-top:6px">${esc(String(n.createdAt||"").slice(0,10))}${n.updatedAt?`（${esc(String(n.updatedAt).slice(0,10))} 更新）`:""}${n.expiresAt?`　表示期限：${esc(n.expiresAt)}`:(hq?"　表示期限：なし":"")}</div>
       </div>
-      ${hq?`<button class="btn sm ghost danger" data-delnotice="${n.id}">削除</button>`:""}
+      ${hq?`<div style="display:flex;flex-direction:column;gap:6px;flex:none"><button class="btn sm ghost" data-editnotice="${n.id}">編集</button><button class="btn sm ghost danger" data-delnotice="${n.id}">削除</button></div>`:""}
       <div style="flex:0 0 100%;margin-top:8px">${hq
         ? `<button class="btn sm ${done.length===targets.length&&targets.length?"":"ghost"}" data-nropen="${n.id}">確認 ${done.length} / ${targets.length} 人 ${open?"▲":"▼"}</button>
            ${open?`<div style="margin-top:8px;font-size:13px;line-height:1.9">
@@ -1463,17 +1463,24 @@ function newsView(){
     ${renewalWaitingHtml()}<h3 style="margin:16px 0 8px">同意書の期限通知</h3>
     ${alerts || '<div class="card muted">期限が近い同意書はありません</div>'}`;
 }
-async function openNoticeForm(){
+async function openNoticeForm(editId){
   if(!isHq()) return;
+  const cur = editId ? S.notices?.[editId] : null; if(editId && !cur) return;
   const d=new Date(); d.setDate(d.getDate()+30);
-  const v = await formModal("お知らせを書く", `
-    <label class="f">タイトル *</label><input class="inp w" name="title">
-    <label class="f">本文</label><textarea class="inp w" name="body" rows="5"></textarea>
-    <label class="f">リンク（任意）</label><input class="inp w" name="link" type="url" inputmode="url" placeholder="https://…">
-    <label class="f">PDFを添付（任意・5MBまで）</label><input class="inp w" name="file" type="file" accept="application/pdf,.pdf">
-    <label class="f">表示期限</label><input class="inp w" name="expiresAt" type="date" value="${ymd(d)}" min="${ymd(new Date())}">
+  const reads = editId ? Object.keys(S.noticeReads||{}).filter(k=>S.noticeReads[k].noticeId===editId) : [];
+  const v = await formModal(cur?"お知らせを編集":"お知らせを書く", `
+    <label class="f">タイトル *</label><input class="inp w" name="title" value="${esc(cur?.title||"")}">
+    <label class="f">本文</label><textarea class="inp w" name="body" rows="5">${esc(cur?.body||"")}</textarea>
+    <label class="f">リンク（任意）</label><input class="inp w" name="link" type="url" inputmode="url" placeholder="https://…" value="${esc(cur?.link||"")}">
+    <label class="f">PDFを添付（任意・5MBまで）</label>
+    ${cur?.file?`<div class="muted" style="font-size:13px;margin-bottom:4px">いまの添付：📄 ${esc(cur.file.name||"PDF")}</div>`:""}
+    <input class="inp w" name="file" type="file" accept="application/pdf,.pdf">
+    ${cur?.file?`<p class="muted" style="font-size:12px;margin:4px 0 0">新しいPDFを選ぶと、いまの添付と入れ替わります。</p>
+    <label class="ck" style="margin-top:6px"><input type="checkbox" name="rmfile"> いまの添付を外す</label>`:""}
+    <label class="f">表示期限</label><input class="inp w" name="expiresAt" type="date" value="${cur ? esc(cur.expiresAt||"") : ymd(d)}">
     <p class="muted" style="font-size:12px;margin:4px 0 0">この日を過ぎると、施術者・管理者の画面から消えます。空にすると、期限なしでずっと表示します。</p>
-    <label class="ck" style="margin-top:10px"><input type="checkbox" name="important"> 重要として表示</label>`, "投稿");
+    <label class="ck" style="margin-top:10px"><input type="checkbox" name="important" ${cur?.important?"checked":""}> 重要として表示</label>
+    ${cur && reads.length?`<label class="ck" style="margin-top:10px"><input type="checkbox" name="reset"> 確認をやり直してもらう（確認済みの ${reads.length} 人を未確認に戻す）</label>`:""}`, cur?"保存":"投稿");
   if(!v) return;
   if(!v.title){ toast("タイトルを入力してください"); return; }
   if(v.link && !safeUrl(v.link)){ toast("リンクは https:// から始まるURLを入れてください"); return; }
@@ -1482,17 +1489,27 @@ async function openNoticeForm(){
     if(!/\.pdf$/i.test(f.name) && f.type!=="application/pdf"){ toast("添付できるのはPDFだけです"); return; }
     if(f.size > NOTICE_FILE_MAX){ toast("PDFが大きすぎます（5MBまで）"); return; }
   }
-  const id=rid(); let file=null;
+  const id = editId || rid(); let file = cur?.file || null;
+  const dropOld = async ()=>{ for(let i=0;i<(cur?.file?.chunks||0);i++) await S.db.collection("noticeFiles").doc(`${id}_${i}`).delete(); };
   if(f){
     toast("PDFを保存しています…");
     let b64; try{ b64 = await new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(String(r.result).split(",")[1]||""); r.onerror=rej; r.readAsDataURL(f); }); }
     catch(e){ toast("PDFを読み込めませんでした"); return; }
     const n=Math.ceil(b64.length/NOTICE_CHUNK);
-    const okf = await safeWrite(async ()=>{ for(let i=0;i<n;i++) await S.db.collection("noticeFiles").doc(`${id}_${i}`).set({noticeId:id, i, data:b64.slice(i*NOTICE_CHUNK,(i+1)*NOTICE_CHUNK)}); });
+    const okf = await safeWrite(async ()=>{ await dropOld(); for(let i=0;i<n;i++) await S.db.collection("noticeFiles").doc(`${id}_${i}`).set({noticeId:id, i, data:b64.slice(i*NOTICE_CHUNK,(i+1)*NOTICE_CHUNK)}); });
     if(!okf) return;
     file={name:f.name, size:f.size, chunks:n};
+  } else if(cur?.file && v.rmfile){
+    if(!(await safeWrite(dropOld))) return;
+    file=null;
   }
-  await safeWrite(()=>S.db.collection("notices").doc(id).set({title:v.title, body:v.body||"", important:!!v.important, link:safeUrl(v.link), expiresAt:v.expiresAt||"", ...(file?{file}:{}), createdAt:new Date().toISOString(), createdBy:S.uid, createdByName:S.me?.name||""}), "お知らせを投稿しました");
+  const base = {title:v.title, body:v.body||"", important:!!v.important, link:safeUrl(v.link), expiresAt:v.expiresAt||"", file:file||null};
+  if(cur){
+    if(v.reset && !(await safeWrite(async ()=>{ for(const k of reads) await S.db.collection("noticeReads").doc(k).delete(); }))) return;
+    await safeWrite(()=>S.db.collection("notices").doc(id).update({...base, updatedAt:new Date().toISOString(), updatedBy:S.uid}), "お知らせを保存しました");
+  } else {
+    await safeWrite(()=>S.db.collection("notices").doc(id).set({...base, createdAt:new Date().toISOString(), createdBy:S.uid, createdByName:S.me?.name||""}), "お知らせを投稿しました");
+  }
 }
 /* ----- 報告後の励ましメッセージ（AIなし・ランダムに1つ） ----- */
 const CHEER_MSGS = [
@@ -2679,6 +2696,7 @@ document.addEventListener("click", async e=>{
   if(ds.scan){ openScan(ds.scan); return; }
   if(ds.origdone){ origDone(ds.origdone); return; }
   if(ds.newnotice){ openNoticeForm(); return; }
+  if(ds.editnotice){ openNoticeForm(ds.editnotice); return; }
   if(ds.newclinic){ editClinic(null); return; }
   if(ds.editclinic){ editClinic(ds.editclinic); return; }
   if(ds.delclinic){ const ok=await modal({title:"この医療機関を削除しますか？", body:"患者に紐づいている場合は、患者ごとに選び直してください。", ok:"削除する"}); if(ok) await safeWrite(()=>S.db.collection("clinics").doc(ds.delclinic).delete(), "削除しました"); return; }

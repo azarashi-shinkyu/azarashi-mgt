@@ -1382,7 +1382,34 @@ async function printAllRec(){
   if(list.length) printTreatmentRecords(list);
 }
 /* ----- お知らせタブ（同意書の期限通知・本部からのお知らせ） ----- */
-const NOTICE_FILE_MAX = 5*1024*1024, NOTICE_CHUNK = 700000;
+const NOTICE_FILE_MAX = 30*1024*1024;
+/* お知らせのPDFの置き場（Firebase の Cloud Storage）。デモでは端末の中だけに持つ */
+const noticeStore = {
+  _mem:{},
+  async _st(){ if(!FB.stM){ FB.stM = await import(`https://www.gstatic.com/firebasejs/${FB_VER}/firebase-storage.js`);
+      FB.st = FB.stM.getStorage(FB.app, "gs://"+(FIREBASE_CONFIG.storageBucket || `${FIREBASE_CONFIG.projectId}.firebasestorage.app`)); } return FB.stM; },
+  async put(path, file, onProg){
+    if(S.local){ this._mem[path]=file; return; }
+    const m=await this._st();
+    await new Promise((res,rej)=>{ const t=m.uploadBytesResumable(m.ref(FB.st,path), file, {contentType:"application/pdf"});
+      t.on("state_changed", sn=>onProg&&onProg(sn.bytesTransferred/sn.totalBytes), rej, res); });
+  },
+  async url(path){ if(S.local){ const f=this._mem[path]; if(!f) throw new Error("missing"); return URL.createObjectURL(f); }
+    const m=await this._st(); return await m.getDownloadURL(m.ref(FB.st,path)); },
+  async del(path){ if(S.local){ delete this._mem[path]; return; }
+    const m=await this._st(); try{ await m.deleteObject(m.ref(FB.st,path)); }catch(e){ if(e?.code!=="storage/object-not-found") throw e; } },
+};
+/* 以前の方式（データベースに分割保存）で付けたPDFも開ける・消せるようにしておく */
+const dropNoticeFile = async (nid, f) => { if(!f) return; if(f.path) await noticeStore.del(f.path); for(let i=0;i<(f.chunks||0);i++) await S.db.collection("noticeFiles").doc(`${nid}_${i}`).delete(); };
+/* 表示期限を過ぎたお知らせのPDFを自動で消す（本部の人が開いたとき。お知らせの文章と確認の記録は残す） */
+async function purgeExpiredNoticeFiles(){
+  if(!isHq() || S._purging) return;
+  const list=Object.entries(S.notices||{}).filter(([id,n])=>n.file && noticeExpired(n) && !(S._purged||{})[id]); if(!list.length) return;
+  S._purging=true; S._purged=S._purged||{};
+  try{ for(const [id,n] of list){ S._purged[id]=true;
+      try{ await dropNoticeFile(id,n.file); await S.db.collection("notices").doc(id).update({file:null, fileRemoved:{name:n.file.name||"PDF", at:new Date().toISOString()}}); }catch(e){ console.error(e); } } }
+  finally{ S._purging=false; }
+}
 const noticeExpired = n => !!n.expiresAt && n.expiresAt < ymd(new Date());
 const noticeReadOf = (nid, uid) => (S.noticeReads||{})[`${nid}_${uid}`];
 /* 確認の対象：施術者と管理者（本部・停止中・アカウント未接続の人は含めない） */
@@ -1399,6 +1426,7 @@ function noticesHtml(){
   /* 本部：表示中→表示終了。施術者・管理者：未確認が上、確認済みは下。どちらも新しい順 */
   list.sort((a,b)=> (hq ? (a._exp-b._exp) : ((!!a._read)-(!!b._read))) || String(b.createdAt).localeCompare(String(a.createdAt)));
   if(!list.length) return `<div class="card muted">お知らせはまだありません</div>`;
+  if(hq) purgeExpiredNoticeFiles();
   const targets = hq ? noticeTargets() : [];
   const unread = hq ? 0 : list.filter(n=>!n._read).length;
   /* 施術者・管理者：未確認だけを表示。確認済みは「過去のお知らせ」を押すと出る */
@@ -1407,7 +1435,7 @@ function noticesHtml(){
   const pastBtn = pastN ? `<div style="text-align:center;margin:10px 0 2px"><button class="btn sm ghost" data-npast="1">${S.nPast?"未確認のお知らせに戻る":`過去のお知らせ（${pastN}件）`}</button></div>` : "";
   if(!hq && !S.nPast && !unread) return `<div class="card muted">未確認のお知らせはありません</div>${pastBtn}`;
   if(!hq && S.nPast && !list.length){ S.nPast=false; return noticesHtml(); }
-  return `${!hq && S.nPast?`<div class="muted" style="font-size:13px;margin:0 0 8px">過去のお知らせ（確認済み）</div>`:""}${!hq && !S.nPast && unread?`<div class="banner" style="border-radius:12px;margin-bottom:10px">まだ確認していないお知らせが ${unread} 件あります。読んだら「確認しました」を押してください。</div>`:""}
+  return `${!hq && S.nPast?`<div class="muted" style="font-size:13px;margin:0 0 8px">過去のお知らせ（確認済み）</div>`:""}
   <div class="card"><ul class="list flat">${list.map(n=>{
     const dim = hq && n._exp;
     const done = hq ? targets.filter(m=>noticeReadOf(n.id,m.id)) : [];
@@ -1419,11 +1447,12 @@ function noticesHtml(){
         ${url||n.file?`<div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
           ${url?`<a class="btn sm ghost" href="${esc(url)}" target="_blank" rel="noopener" style="text-decoration:none">🔗 ${esc(n.linkLabel||"リンクを開く")}</a>`:""}
           ${n.file?`<button class="btn sm ghost" data-noticefile="${n.id}">📄 ${esc(n.file.name||"PDF")}</button>`:""}</div>`:""}
+        ${hq&&!n.file&&n.fileRemoved?`<div class="muted" style="font-size:11px;margin-top:6px">添付のPDF（${esc(n.fileRemoved.name)}）は、表示期限が過ぎたため自動で削除しました</div>`:""}
         <div class="muted" style="font-size:11px;margin-top:6px">${esc(String(n.createdAt||"").slice(0,10))}${n.updatedAt?`（${esc(String(n.updatedAt).slice(0,10))} 更新）`:""}${n.expiresAt?`　表示期限：${esc(n.expiresAt)}`:(hq?"　表示期限：なし":"")}</div>
       </div>
-      ${hq?`<div style="display:flex;flex-direction:column;gap:6px;flex:none"><button class="btn sm ghost" data-editnotice="${n.id}">編集</button><button class="btn sm ghost danger" data-delnotice="${n.id}">削除</button></div>`:""}
       <div style="flex:0 0 100%;margin-top:8px">${hq
-        ? `<button class="btn sm ${done.length===targets.length&&targets.length?"":"ghost"}" data-nropen="${n.id}">確認 ${done.length} / ${targets.length} 人 ${open?"▲":"▼"}</button>
+        ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><button class="btn sm ${done.length===targets.length&&targets.length?"":"ghost"}" data-nropen="${n.id}">確認 ${done.length} / ${targets.length} 人 ${open?"▲":"▼"}</button>
+             <span style="flex:1"></span><button class="btn sm ghost" data-editnotice="${n.id}">編集</button><button class="btn sm ghost danger" data-delnotice="${n.id}">削除</button></div>
            ${open?`<div style="margin-top:8px;font-size:13px;line-height:1.9">
              <div><b style="color:var(--warn)">未確認（${targets.length-done.length}人）</b>：${targets.filter(m=>!noticeReadOf(n.id,m.id)).map(m=>esc(m.name)).join("、")||"なし"}</div>
              <div><b style="color:var(--ok)">確認済み（${done.length}人）</b>${done.length?`<ul style="margin:2px 0 0;padding-left:18px">${done.map(m=>`<li style="display:list-item;padding:0;border:0">${esc(m.name)} <span class="muted" style="font-size:12px">${fmtAt(noticeReadOf(n.id,m.id).at)}</span></li>`).join("")}</ul>`:"：なし"}</div></div>`:""}`
@@ -1436,20 +1465,22 @@ async function markNoticeRead(nid){
 }
 async function openNoticeFile(nid){
   const f=S.notices?.[nid]?.file; if(!f) return;
-  toast("PDFを読み込んでいます…");
+  /* 先に空の画面を開いておく（読み込みを待ってから開くと、スマホでは止められることがあるため） */
+  const w = window.open("", "_blank"); if(w){ try{ w.document.write('<p style="font-family:sans-serif;padding:24px">PDFを読み込んでいます…</p>'); }catch(_){} }
+  const go = url => { if(w && !w.closed) w.location.href=url; else { const a=document.createElement("a"); a.href=url; a.target="_blank"; a.rel="noopener"; document.body.appendChild(a); a.click(); a.remove(); } };
   try{
+    if(f.path){ go(await noticeStore.url(f.path)); return; }
     const parts=[]; for(let i=0;i<(f.chunks||0);i++){ const d=await S.db.collection("noticeFiles").doc(`${nid}_${i}`).get(); if(!d.exists) throw new Error("missing"); parts.push(d.data().data); }
     const bin=atob(parts.join("")); const u8=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) u8[i]=bin.charCodeAt(i);
-    const url=URL.createObjectURL(new Blob([u8],{type:"application/pdf"}));
-    const a=document.createElement("a"); a.href=url; a.target="_blank"; a.rel="noopener"; document.body.appendChild(a); a.click(); a.remove();
+    const url=URL.createObjectURL(new Blob([u8],{type:"application/pdf"})); go(url);
     setTimeout(()=>URL.revokeObjectURL(url), 5*60*1000);
-  }catch(e){ console.error(e); toast("PDFを開けませんでした"); }
+  }catch(e){ console.error(e); if(w && !w.closed) w.close(); toast("PDFを開けませんでした"); }
 }
 async function deleteNotice(nid){
   const n=S.notices?.[nid]; if(!n || !isHq()) return;
   const ok=await modal({title:"このお知らせを削除しますか？", body:"確認の記録と添付のPDFも一緒に消えます。", ok:"削除する"}); if(!ok) return;
   const okd = await safeWrite(async ()=>{
-    for(let i=0;i<(n.file?.chunks||0);i++) await S.db.collection("noticeFiles").doc(`${nid}_${i}`).delete();
+    await dropNoticeFile(nid, n.file);
     for(const k of Object.keys(S.noticeReads||{})) if(S.noticeReads[k].noticeId===nid) await S.db.collection("noticeReads").doc(k).delete();
     await S.db.collection("notices").doc(nid).delete();
   }, "削除しました");
@@ -1472,13 +1503,13 @@ async function openNoticeForm(editId){
     <label class="f">タイトル *</label><input class="inp w" name="title" value="${esc(cur?.title||"")}">
     <label class="f">本文</label><textarea class="inp w" name="body" rows="5">${esc(cur?.body||"")}</textarea>
     <label class="f">リンク（任意）</label><input class="inp w" name="link" type="url" inputmode="url" placeholder="https://…" value="${esc(cur?.link||"")}">
-    <label class="f">PDFを添付（任意・5MBまで）</label>
+    <label class="f">PDFを添付（任意・30MBまで）</label>
     ${cur?.file?`<div class="muted" style="font-size:13px;margin-bottom:4px">いまの添付：📄 ${esc(cur.file.name||"PDF")}</div>`:""}
     <input class="inp w" name="file" type="file" accept="application/pdf,.pdf">
     ${cur?.file?`<p class="muted" style="font-size:12px;margin:4px 0 0">新しいPDFを選ぶと、いまの添付と入れ替わります。</p>
     <label class="ck" style="margin-top:6px"><input type="checkbox" name="rmfile"> いまの添付を外す</label>`:""}
     <label class="f">表示期限</label><input class="inp w" name="expiresAt" type="date" value="${cur ? esc(cur.expiresAt||"") : ymd(d)}">
-    <p class="muted" style="font-size:12px;margin:4px 0 0">この日を過ぎると、施術者・管理者の画面から消えます。空にすると、期限なしでずっと表示します。</p>
+    <p class="muted" style="font-size:12px;margin:4px 0 0">この日を過ぎると、施術者・管理者の画面から消えます。添付のPDFも自動で削除されます。空にすると、期限なしでずっと表示します。</p>
     <label class="ck" style="margin-top:10px"><input type="checkbox" name="important" ${cur?.important?"checked":""}> 重要として表示</label>
     ${cur && reads.length?`<label class="ck" style="margin-top:10px"><input type="checkbox" name="reset"> 確認をやり直してもらう（確認済みの ${reads.length} 人を未確認に戻す）</label>`:""}`, cur?"保存":"投稿");
   if(!v) return;
@@ -1487,18 +1518,16 @@ async function openNoticeForm(editId){
   const f = v.file && v.file.size ? v.file : null;
   if(f){
     if(!/\.pdf$/i.test(f.name) && f.type!=="application/pdf"){ toast("添付できるのはPDFだけです"); return; }
-    if(f.size > NOTICE_FILE_MAX){ toast("PDFが大きすぎます（5MBまで）"); return; }
+    if(f.size > NOTICE_FILE_MAX){ toast("PDFが大きすぎます（30MBまで）"); return; }
   }
   const id = editId || rid(); let file = cur?.file || null;
-  const dropOld = async ()=>{ for(let i=0;i<(cur?.file?.chunks||0);i++) await S.db.collection("noticeFiles").doc(`${id}_${i}`).delete(); };
+  const dropOld = () => dropNoticeFile(id, cur?.file);
   if(f){
     toast("PDFを保存しています…");
-    let b64; try{ b64 = await new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(String(r.result).split(",")[1]||""); r.onerror=rej; r.readAsDataURL(f); }); }
-    catch(e){ toast("PDFを読み込めませんでした"); return; }
-    const n=Math.ceil(b64.length/NOTICE_CHUNK);
-    const okf = await safeWrite(async ()=>{ await dropOld(); for(let i=0;i<n;i++) await S.db.collection("noticeFiles").doc(`${id}_${i}`).set({noticeId:id, i, data:b64.slice(i*NOTICE_CHUNK,(i+1)*NOTICE_CHUNK)}); });
+    const path=`notices/${id}/${Date.now()}.pdf`;
+    const okf = await safeWrite(async ()=>{ await noticeStore.put(path, f, r=>{ const t=$("#toast"); if(t) t.textContent=`PDFを保存しています… ${Math.round(r*100)}%`; }); await dropOld(); });
     if(!okf) return;
-    file={name:f.name, size:f.size, chunks:n};
+    file={name:f.name, size:f.size, path};
   } else if(cur?.file && v.rmfile){
     if(!(await safeWrite(dropOld))) return;
     file=null;

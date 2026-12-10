@@ -1,0 +1,24 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    // Firestore の members / config/roles を見て、メンバーか・本部かを判定する
+    function isMember() {
+      return signedIn()
+        && firestore.exists(/databases/(default)/documents/members/$(uid()))
+        && firestore.get(/databases/(default)/documents/members/$(uid())).data.get('active', true) != false;
+    }
+    function roles() { return firestore.get(/databases/(default)/documents/config/roles).data; }
+    function isHq() { return isMember() && (roles().owner == uid() || uid() in roles().get('hq', [])); }
+
+    // お知らせに添付するPDF：読めるのはメンバーだけ。保存・削除は本部だけ（30MBまで、PDFのみ）
+    match /notices/{noticeId}/{fileName} {
+      allow read: if isMember();
+      allow create, update: if isHq()
+                            && request.resource.size <= 30 * 1024 * 1024
+                            && request.resource.contentType == 'application/pdf';
+      allow delete: if isHq();
+    }
+  }
+}

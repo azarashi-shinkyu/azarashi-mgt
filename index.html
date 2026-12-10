@@ -1031,6 +1031,8 @@ function computeMonth(){
     o.missing = [["insurerNo","保険者番号"],["bango","記号・番号"],["burden","負担割合"],["birth","生年月日"],["disease","傷病名"],["consentDoctor","同意医師"],["consentDate","同意日"]].filter(([k])=>!p[k]).map(x=>x[1]);
     o.saved = saved || null;
     o.changed = saved ? (saved.total!==o.total || saved.days!==o.days.length) : false;
+    /* 紙のレセプトから取り込んだ月は、取り込んだ金額をそのまま正とする（料金表での計算し直しはしない） */
+    if(saved?.imported){ o.imported=true; o.lines=saved.lines||o.lines; o.total=saved.total; o.burden=saved.burden; o.claim=saved.claim; o.selfTotal=saved.burden+(o.hokengai||0); o.changed=false; }
   }
   const order = Object.fromEntries(facList().map((f,i)=>[f.id,i]));
   return list.sort((a,b)=> String(storeName(a.storeId)).localeCompare(storeName(b.storeId),"ja") || (order[a.fid]??99)-(order[b.fid]??99) || String(a.p.name).localeCompare(b.p.name,"ja"));
@@ -1116,14 +1118,14 @@ function receiptView(){
       <td style="text-align:center"><input type="checkbox" data-rcsel="${o.pid}" ${S.rcSel.has(o.pid)?"checked":""} aria-label="${esc(o.p.name)}を選択" style="width:18px;height:18px"></td>
       <td style="text-align:left"><b>${esc(o.p.name)}</b><div class="muted" style="font-size:11px">${esc(storeName(o.storeId))}・${esc(memberName(o.staffId))}</div></td>
       <td>${esc(facName(o.fid))}</td><td>${o.days.length}</td><td>${yen(o.total)}</td><td>${o.p.burden?esc(o.p.burden)+"割":"1割?"}<div class="muted" style="font-size:11px">${yen(o.burden)}${o.hokengai?`＋保険外${yen(o.hokengai)}`:""}</div></td><td><b>${yen(o.claim)}</b></td>
-      <td>${o.missing.length?`<span class="badge warn" title="${esc(o.missing.join("・"))}">保険情報 未入力${o.missing.length}</span>`:o.saved&&!o.changed?`<span class="badge ok">確定</span>`:o.changed?`<span class="badge warn">要再確定</span>`:`<span class="badge info">未確定</span>`}</td>
+      <td>${o.missing.length?`<span class="badge warn" title="${esc(o.missing.join("・"))}">保険情報 未入力${o.missing.length}</span>`:o.saved&&!o.changed?`<span class="badge ok">${o.imported?"確定（取込）":"確定"}</span>`:o.changed?`<span class="badge warn">要再確定</span>`:`<span class="badge info">未確定</span>`}</td>
       <td style="white-space:nowrap"><button class="btn sm ghost" data-rcedit="${o.pid}">算定</button> <button class="btn sm ghost" data-editpt="${o.pid}">保険</button> <button class="btn sm" data-rcpreview="${o.pid}">見る</button></td>
     </tr>`).join("")}</tbody></table></div></section>`
   : `<div class="empty">${jpMonth(S.month)}の報告はまだありません。</div>`}
   <div class="legend">料金は設定 ▸ 料金表の額で計算しています（初期値：令和8年度改定）。訪問施術料は、同じ日に同じ施設で施術した人数（1人／2人／3〜9人／10〜19人／20人以上）で自動判定し、月16回目以降は半額で計算します。</div>`;
 }
 async function confirmReceipts(){
-  const list = computeMonth().filter(o=> (S.rcStore??"all")==="all" || (o.storeId||"")===S.rcStore);
+  const list = computeMonth().filter(o=> ((S.rcStore??"all")==="all" || (o.storeId||"")===S.rcStore) && !o.imported);
   const miss = list.filter(o=>o.missing.length).length;
   const ok = await modal({title:`${jpMonth(S.month)}のレセプトを確定しますか？`, body:`${list.length}件を確定し、売上・PLに反映します。${miss?`<br>保険情報が未入力の患者が${miss}名います（確定はできます）。`:""}`, ok:"確定"});
   if(!ok) return;
@@ -2614,9 +2616,71 @@ function dataView(){
     <p class="muted" style="margin-top:0">患者、日報、レセプト、PL、営業記録などをまとめて1つのファイルに保存します。月に1回（レセプト確定のあとなど）保存して、パソコンやGoogleドライブに置いておいてください。</p>
     <div class="row"><button class="btn pri" data-backup="1">バックアップを保存</button><span class="muted" style="font-size:13px">前回：${last?new Date(last).toLocaleString("ja-JP"):"まだありません"}</span></div>
     <p class="muted" style="font-size:12px">ファイルには患者さんの個人情報が入っています。人に渡したり、共有フォルダに置いたりしないでください。</p></section>
+  ${isHq()?`<section class="card"><h2>過去のレセプトを取り込む</h2>
+    <p class="muted" style="margin-top:0">紙のレセプトから作った取り込み用ファイルを選ぶと、患者の情報・その月の施術日（日報）・レセプトの金額を登録します。登録の前に、内容の確認画面が出ます。</p>
+    <label class="btn" style="display:inline-block">取り込み用ファイルを選ぶ<input type="file" id="rcImportFile" accept=".json,application/json" style="display:none"></label></section>`:""}
   ${S.isOwner?`<section class="card"><h2>バックアップから復元</h2>
     <p class="muted" style="margin-top:0">保存したバックアップファイルを選ぶと、その内容でデータを書き戻します。本部だけが使えます。</p>
     <label class="btn" style="display:inline-block">ファイルを選んで復元<input type="file" id="restoreFile" accept=".json,application/json" style="display:none"></label></section>`:""}`;
+}
+/* ----- 過去のレセプトの取り込み（紙のレセプトを読み取って作ったファイルから） ----- */
+const pnameKey = v => String(v||"").normalize("NFKC").replace(/\s+/g,"");
+async function startReceiptImport(file){
+  if(!isHq()) return;
+  let data; try{ data=JSON.parse(await file.text()); }catch(e){ toast("ファイルを読み込めませんでした"); return; }
+  if(data?.kind!=="azarashi-receipt-import" || !/^\d{4}-\d{2}$/.test(data.month||"") || !Array.isArray(data.patients) || !data.patients.length){ toast("取り込み用のファイルではありません"); return; }
+  const month=data.month; const pts=data.patients;
+  const exist=Object.entries(S.patients||{}).map(([id,p])=>({id,...p}));
+  const cand = q => exist.filter(e=> pnameKey(e.name)===pnameKey(q.name) || (q.kana && e.kana && pnameKey(toHalfKana(e.kana))===pnameKey(toHalfKana(q.kana)) && (!e.birth || e.birth===q.birth)));
+  const staff=staffList().filter(m=>!m.placeholder);
+  const defStaff = staff.find(m=>pnameKey(m.name)===pnameKey(data.staffName))?.id || "";
+  const rows = pts.map((q,i)=>{ const cs=cand(q); const sure=cs.filter(c=>!c.birth || c.birth===q.birth);
+    const def = sure.length===1 ? sure[0].id : "new";
+    const diff = cs.some(c=>c.birth && c.birth!==q.birth);
+    return `<div style="padding:10px 0;border-bottom:1px solid #e3e6ea">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline"><div><b>${esc(q.name)}</b> <span class="muted" style="font-size:12px">${esc(q.birth?wareki(q.birth):"")}</span></div>
+        <div style="white-space:nowrap;font-size:13px">${(q.dates||[]).length}日・${yen(q.receipt?.total||0)}円</div></div>
+      <select class="inp w" name="m_${i}" style="margin-top:6px;font-size:14px"><option value="new" ${def==="new"?"selected":""}>新しく登録する</option>${cs.map(c=>`<option value="${c.id}" ${def===c.id?"selected":""}>登録済みの「${esc(c.name)}」${c.birth?`（${esc(wareki(c.birth))}）`:""}に入れる</option>`).join("")}</select>
+      ${diff?`<div style="color:var(--warn);font-size:12px;margin-top:4px">同じ名前で生年月日が違う人が登録されています。別人なら「新しく登録する」のままにしてください。</div>`:""}</div>`; }).join("");
+  const sum = k => pts.reduce((a,q)=>a+(Number(q.receipt?.[k])||0),0);
+  const v = await formModal(`${jpMonth(month)}のレセプトを取り込む`, `
+    <p class="muted" style="font-size:13px;margin-top:0">${esc(data.store||"")}　患者 ${pts.length}名・延べ ${pts.reduce((a,q)=>a+(q.dates||[]).length,0)}日・合計 ${yen(sum("total"))}円（一部負担金 ${yen(sum("burden"))}円／請求額 ${yen(sum("claim"))}円）</p>
+    <label class="f">施術者（この人の日報として登録します）*</label>
+    <select class="inp w" name="staff"><option value="">選んでください</option>${staff.map(m=>`<option value="${m.id}" ${m.id===defStaff?"selected":""}>${esc(m.name)}${m.storeId&&S.stores?.[m.storeId]?`（${esc(S.stores[m.storeId].name)}）`:""}</option>`).join("")}</select>
+    ${defStaff?"":`<p style="color:var(--warn);font-size:12px;margin:4px 0 0">ファイルの施術者「${esc(data.staffName||"")}」と同じ名前のメンバーが見つかりません。選んでください。</p>`}
+    <label class="f" style="margin-top:12px">患者ごとの登録のしかた</label>
+    <div>${rows}</div>
+    <p class="muted" style="font-size:12px">・登録済みの患者に入れる場合、すでに入力されている項目は書き換えません（空欄だけを埋めます）。<br>・同じ日の日報がすでにある場合は、その日報に患者を足します。<br>・その月に確定済みのレセプトがある患者は、金額を上書きしません。</p>`, "取り込む", true);
+  if(!v) return;
+  if(!v.staff || !S.members[v.staff]){ toast("施術者を選んでください"); return; }
+  const staffId=v.staff, staffName=S.members[staffId].name, storeId=storeOfStaff(staffId), now=new Date().toISOString();
+  toast("取り込んでいます…");
+  const res={newP:0, updP:0, rep:0, rc:0, rcSkip:[]}; const pidOf=[];
+  const ok = await safeWrite(async ()=>{
+    for(let i=0;i<pts.length;i++){ const q=pts[i]; const pick=v[`m_${i}`]||"new";
+      const f={...(q.fields||{})}; if(f.insurerNo && insurerNameOf(f.insurerNo)) f.insurerName=insurerNameOf(f.insurerNo);
+      for(const k of ["seiKana","meiKana"]) if(f[k]) f[k]=toHalfKana(f[k]).trim(); q.kana=toHalfKana(q.kana||"").trim();
+      if(f.kohiNo){ const kc=kohiCandidates(f.kohiNo); if(kc.length===1) f.kohiName=kc[0]; }
+      if(pick==="new" || !S.patients[pick]){ const pid=rid(); pidOf[i]=pid;
+        await S.db.collection("patients").doc(pid).set({...f, name:q.name, kana:q.kana||"", birth:q.birth||"", facilityId:HOME_ID, active:true, createdBy:S.uid, createdAt:now, updatedBy:S.uid, updatedAt:now, importedFrom:data.source||""}); res.newP++; }
+      else { pidOf[i]=pick; const cur=S.patients[pick]; const add={};
+        for(const [k,val] of Object.entries({...f, kana:q.kana||"", birth:q.birth||""})) if(val!=="" && val!=null && (cur[k]===undefined || cur[k]==="" || cur[k]===null)) add[k]=val;
+        if(Object.keys(add).length){ await S.db.collection("patients").doc(pick).update({...add, updatedBy:S.uid, updatedAt:now}); } res.updP++; }
+    }
+    const byDate={}; pts.forEach((q,i)=>(q.dates||[]).forEach(d=>(byDate[d]=byDate[d]||[]).push(i)));
+    for(const [date,idxs] of Object.entries(byDate)){ const ref=S.db.collection("reports").doc(`${staffId}_${date}`); const snap=await ref.get(); const old=snap.exists?snap.data():null;
+      const items=[...(old?.items||[])];
+      for(const i of idxs) if(!items.some(it=>it.patientId===pidOf[i])){ const fid=S.patients[pidOf[i]]?.facilityId ?? HOME_ID; items.push({patientId:pidOf[i], patientName:pts[i].name, facilityId:fid, facilityName:facName(fid)}); }
+      await ref.set({...(old||{}), staffId, staffName, date, month:date.slice(0,7), items, submittedAt:old?.submittedAt||now, importedAt:now}); res.rep++; }
+    for(let i=0;i<pts.length;i++){ const q=pts[i]; if(!q.receipt) continue; const pid=pidOf[i]; const ref=S.db.collection("receipts").doc(`${pid}_${month}`); const snap=await ref.get();
+      if(snap.exists && !snap.data().imported){ res.rcSkip.push(q.name); continue; }
+      await ref.set({month, patientId:pid, patientName:q.name, storeId, staffId, facilityId:S.patients[pid]?.facilityId ?? HOME_ID, days:(q.dates||[]).length, dates:q.dates||[], lines:q.receipt.lines||[], total:q.receipt.total, burden:q.receipt.burden, claim:q.receipt.claim,
+        opts:q.receipt.opts||{}, confirmedAt:now, confirmedBy:S.uid, imported:true, importedFrom:data.source||""}); res.rc++; }
+  });
+  if(!ok) return;
+  S._subMonth=null;
+  await modal({title:"取り込みました", body:`新しく登録した患者：${res.newP}名<br>登録済みの患者に追加：${res.updP}名<br>日報：${res.rep}日分<br>レセプト：${res.rc}件${res.rcSkip.length?`<br><span style="color:var(--warn)">確定済みのため金額を入れなかった患者：${res.rcSkip.map(esc).join("、")}</span>`:""}<br><br>「実績」「レセプト」「売上・PL」で ${jpMonth(month)} を開くと確認できます。`, ok:"OK"});
+  render();
 }
 /* ---------- events ---------- */
 document.addEventListener("click", async e=>{
@@ -2757,6 +2821,7 @@ document.addEventListener("change", async e=>{
   if(t.id==="rcStore"){ S.rcStore=t.value; render(); return; }
   if(t.dataset.memstore!==undefined){ await safeWrite(()=>S.db.collection("members").doc(t.dataset.memstore).update({storeId:t.value}), "店舗を設定しました"); return; }
   if(t.id==="monthStaff"){ S.monthStaff=t.value; render(); return; }
+  if(t.id==="rcImportFile"){ const f=t.files[0]; t.value=""; if(f) startReceiptImport(f); return; }
   if(t.dataset.movept){ await safeWrite(()=>S.db.collection("patients").doc(t.dataset.movept).update({facilityId:t.value}), `${facName(t.value)} に移動しました`); return; }
   if(t.dataset.role){
     if(!isHq()) return;

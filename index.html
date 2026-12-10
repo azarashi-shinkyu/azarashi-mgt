@@ -976,18 +976,37 @@ function wareki(s, withDay=true){
 }
 
 /* ----- 月の計算（報告 → レセプト） ----- */
+/* 住所から「同じ建物」を判定するためのキー（町名＋丁目・番・号まで。部屋番号は見ない）。判定できない住所は null */
+function bldgKey(addr){
+  let a=String(addr||"").normalize("NFKC").replace(/〒?\s*\d{3}-?\d{4}/,"").trim().replace(/\s+/g,"/").replace(/^\/+/,"");
+  if(!a) return null;
+  const hasCho=/丁目/.test(a);
+  a=a.replace(/[‐‑‒–—―−ー－]/g,"-").replace(/丁目|番地の?|番|の(?=\d)/g,"-").replace(/号/g,"").replace(/-+/g,"-");
+  const m=a.match(/^(.*?)(\d+(?:-\d+)*)/); if(!m || !m[1]) return null;
+  m[1]=m[1].replace(/\//g,"");
+  let n=m[2].split("-");
+  if(n.length>3) n=n.slice(0,3);
+  else if(n.length===3 && !hasCho && Number(n[2])>=100) n=n.slice(0,2);   /* 例：○○町11-2-302 の 302 は部屋番号とみなす */
+  return m[1]+n.join("-");
+}
+/* 訪問施術料の人数を数える単位：施設はその施設、居宅は住所から判定した建物（住所がなければ1人） */
+const visitGroup = (p, fid) => fid===HOME_ID ? (bldgKey(p?.address) ? "addr:"+bldgKey(p.address) : null) : fid;
+/* 同じ建物に住んでいる、ほかの居宅の患者 */
+const sameBldgPatients = (pid, addr) => { const k=bldgKey(addr); if(!k) return [];
+  return Object.entries(S.patients||{}).filter(([id,q])=>id!==pid && isContracted(q) && (q.facilityId??HOME_ID)===HOME_ID && bldgKey(q.address)===k).map(([id,q])=>q.name); };
 function computeMonth(){
   const F = fees(); const out = {}; const cnt = {};
   for(const r of S.monthReports) for(const it of (r.items||[])){
     const p=S.patients[it.patientId]; const fid=p?.facilityId ?? it.facilityId;
-    if(fid===HOME_ID) continue;
-    const k=r.staffId+"|"+r.date+"|"+fid; cnt[k]=(cnt[k]||0)+1;
+    const g=visitGroup(p, fid); if(!g) continue;
+    const k=r.staffId+"|"+r.date+"|"+g; cnt[k]=(cnt[k]||0)+1;
   }
   for(const r of S.monthReports) for(const it of (r.items||[])){
     const pid=it.patientId; const p=S.patients[pid] || {name:it.patientName||"?", facilityId:it.facilityId};
     const fid=p.facilityId ?? it.facilityId;
     const o = out[pid] || (out[pid] = {pid, p, fid, days:[], staffDays:{}});
-    const n = fid===HOME_ID ? 1 : (cnt[r.staffId+"|"+r.date+"|"+fid]||1);
+    const g = visitGroup(p, fid);
+    const n = g ? (cnt[r.staffId+"|"+r.date+"|"+g]||1) : 1;
     if(!o.days.some(d=>d.date===r.date)) o.days.push({date:r.date, n, staffId:r.staffId});
     o.staffDays[r.staffId]=(o.staffDays[r.staffId]||0)+1;
   }
@@ -1122,7 +1141,7 @@ function receiptView(){
       <td style="white-space:nowrap"><button class="btn sm ghost" data-rcedit="${o.pid}">算定</button> <button class="btn sm ghost" data-editpt="${o.pid}">保険</button> <button class="btn sm" data-rcpreview="${o.pid}">見る</button></td>
     </tr>`).join("")}</tbody></table></div></section>`
   : `<div class="empty">${jpMonth(S.month)}の報告はまだありません。</div>`}
-  <div class="legend">料金は設定 ▸ 料金表の額で計算しています（初期値：令和8年度改定）。訪問施術料は、同じ日に同じ施設で施術した人数（1人／2人／3〜9人／10〜19人／20人以上）で自動判定し、月16回目以降は半額で計算します。</div>`;
+  <div class="legend">料金は設定 ▸ 料金表の額で計算しています（初期値：令和8年度改定）。訪問施術料は、同じ日に同じ施設で施術した人数（1人／2人／3〜9人／10〜19人／20人以上）で自動判定します。居宅の患者は、住所から同じ建物かどうかを判定して人数に数えます。月16回目以降は半額で計算します。</div>`;
 }
 async function confirmReceipts(){
   const list = computeMonth().filter(o=> ((S.rcStore??"all")==="all" || (o.storeId||"")===S.rcStore) && !o.imported);
@@ -1193,7 +1212,7 @@ function receiptSheet(o){
   <table class="g">
     <tr><td class="l" rowspan="3">施術証明欄</td><td class="v" colspan="3">上記のとおり施術を行い、その費用を領収しました（又は請求します）。</td></tr>
     <tr>${cell("施術所 名称・所在地",esc([st.clinicName||st.name, st.address, st.phone?("TEL "+st.phone):""].filter(Boolean).join("　")))}</tr>
-    <tr>${cell("施術者氏名・登録記号番号",esc([memberName(o.staffId), st.regNo].filter(Boolean).join("　")) + "　　　　　印")}</tr>
+    <tr>${cell("施術管理者氏名・登録記号番号",esc([st.managerName || memberName(o.staffId), st.regNo].filter(Boolean).join("　")) + "　　　　　印")}</tr>
   </table>
   <table class="g sign">
     <tr><td class="l">申請欄</td><td class="v">上記の療養費を申請します。　　年　　月　　日<br>申請者（被保険者）住所<br>氏名　　　　　　　　　　　　　　　　　電話</td></tr>
@@ -2124,7 +2143,8 @@ async function editPatient(pid, opts={}){
       <div style="width:100px"><label class="f">性別</label>${sel("gender",["","男","女"],p.gender)}</div>
     </div>
     <div style="margin-top:8px"><label class="f">住居</label><select class="inp" name="facilityId" style="width:auto;min-width:160px">${facList().map(f=>`<option value="${esc(f.id)}" ${f.id===p.facilityId?"selected":""}>${esc(f.name)}</option>`).join("")}</select></div>
-    <div style="margin-top:8px"><label class="f">住所</label>${inp("address")}</div>
+    <div style="margin-top:8px"><label class="f">住所</label>${inp("address")}
+      <div id="sameBldg" data-pid="${esc(pid)}" class="muted" style="font-size:12px;margin-top:4px">${(()=>{ const o=(p.facilityId??HOME_ID)===HOME_ID ? sameBldgPatients(pid, p.address) : []; return o.length?`同じ建物の患者：${o.map(esc).join("、")}（同じ日に施術すると、訪問施術料は人数で自動判定されます）`:""; })()}</div></div>
     <div class="fgrid" style="margin-top:8px">
     <div><label class="f">自宅の電話</label>${inp("phoneHome","例：072-000-0000","tel")}</div>
     <div><label class="f">携帯電話</label>${inp("phoneMobile","例：090-0000-0000","tel")}</div>
@@ -2325,6 +2345,7 @@ function refreshConsentDoctors(form){
 function bindFacFormatters(form){
   /* 入力中（変換中は除く）・変換確定後・フォーカスが外れた時・保存時に、必ず整える */
   form.addEventListener("input", e=>{ if(!e.isComposing) { fixFacField(e.target); if(e.target.name==="kohiNo") updKohi(form); if(e.target.name==="insurerNo") updInsurer(form); } });
+  form.addEventListener("input", e=>{ if(e.target.name==="address"){ const box=form.querySelector("#sameBldg"); if(box){ const home=(form.querySelector('[name="facilityId"]')?.value??HOME_ID)===HOME_ID; const o=home?sameBldgPatients(box.dataset.pid||"", e.target.value):[]; box.textContent=o.length?`同じ建物の患者：${o.join("、")}（同じ日に施術すると、訪問施術料は人数で自動判定されます）`:""; } } });
   form.addEventListener("compositionend", e=>{ fixFacField(e.target); if(e.target.name==="kohiNo") updKohi(form); if(e.target.name==="insurerNo") updInsurer(form); });
   form.addEventListener("change", e=>{
     fixFacField(e.target);

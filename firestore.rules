@@ -77,7 +77,16 @@ service cloud.firestore {
       allow read, update, delete: if isMember() && resource.data.createdBy == request.auth.uid;
       allow create: if isMember() && request.resource.data.createdBy == request.auth.uid;
     }
-    match /notices/{id} { allow read: if isMember(); allow write: if isAdmin(); }
+    // お知らせ：書くのは本部だけ。添付のPDFは分割して noticeFiles に保存
+    match /notices/{id}     { allow read: if isMember(); allow write: if isHq(); }
+    match /noticeFiles/{id} { allow read: if isMember(); allow write: if isHq(); }
+    // お知らせの「確認しました」：本人が自分の分だけ記録できる。全員分を見られるのは本部だけ
+    match /noticeReads/{id} {
+      allow read: if isHq() || (isMember() && resource.data.uid == uid());
+      allow create, update: if isMember() && request.resource.data.uid == uid()
+                            && id == request.resource.data.noticeId + '_' + uid();
+      allow delete: if isHq();
+    }
     match /consentScans/{id} { allow read, write: if isMember(); }
     match /clinics/{id} { allow read: if isMember(); allow write: if isAdmin(); }
     match /pl/{id}       { allow read, write: if isAdmin(); }

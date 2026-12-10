@@ -355,7 +355,7 @@ const DEMO = /[?&#]demo\b/.test(location.href) || location.protocol==="file:";
 function resetSession(){
   (S._unsubs||[]).forEach(f=>{ try{f()}catch(e){} }); S._unsubs=[];
   S.monthUnsub?.(); S.confUnsub?.(); S.rcUnsub?.(); S.plUnsub?.();
-  Object.assign(S,{uid:null, me:null, members:{}, facilities:{}, patients:{}, stores:{}, sales:{}, isOwner:false, admins:[], roles:null, _subMonth:null, _salesSub:false, _adminSubs:false, notMember:false, needOwnerSetup:false, tab:null,
+  Object.assign(S,{notices:undefined, noticeReads:undefined, nPast:false, uid:null, me:null, members:{}, facilities:{}, patients:{}, stores:{}, sales:{}, isOwner:false, admins:[], roles:null, _subMonth:null, _salesSub:false, _adminSubs:false, notMember:false, needOwnerSetup:false, tab:null,
     loaded:{members:false,facilities:false,patients:false}});
 }
 const track = u => { (S._unsubs=S._unsubs||[]).push(u); return u; };
@@ -392,6 +392,9 @@ function startData(){
   track(S.db.collection("clinics").onSnapshot(snap=>{ const m={}; snap.docs.forEach(d=>m[d.id]=d.data()); S.clinics=m; render(); }, onErr));
   track(S.db.collection("config").doc("facRoles").onSnapshot(snap=>{ S.facRoles = snap.exists ? (snap.data().list||[]) : []; render(); }, ()=>{ S.facRoles = S.facRoles||[]; }));
   track(S.db.collection("notices").onSnapshot(snap=>{ const m={}; snap.docs.forEach(d=>m[d.id]=d.data()); S.notices=m; render(); }, onErr));
+  // お知らせの「確認しました」：本部は全員分、それ以外は自分の分だけ読む
+  { const q = isHq() ? S.db.collection("noticeReads") : S.db.collection("noticeReads").where("uid","==",S.uid);
+    track(q.onSnapshot(snap=>{ const m={}; snap.docs.forEach(d=>m[d.id]=d.data()); S.noticeReads=m; render(); }, e=>{ console.error(e); S.noticeReads=S.noticeReads||{}; render(); })); }
 }
 function startAdminData(){
   if(S._adminSubs || !isAdmin()) return; S._adminSubs=true;
@@ -451,6 +454,11 @@ function render(){
   if(storeScoped()){ const rest=tabs.filter(t=>!["news","collect","receipt","sales"].includes(t[0])).map(t=>t[0]==="pl"?["pl","売上"]:t); tabs.length=0; tabs.push(["news","お知らせ"],["daily","日報"],["collect","報告回収"],...rest); }
   if(isHq() && !S.isOwner){ const pm=hqPermsOf(S.uid); for(let i=tabs.length-1;i>=0;i--) if(HQ_ALL.includes(tabs[i][0]) && !pm.includes(tabs[i][0])) tabs.splice(i,1);
     const h=hqHomeOf(S.uid); const i=tabs.findIndex(t=>t[0]===h); if(i>0) tabs.unshift(tabs.splice(i,1)[0]); }
+  /* 施術者・管理者：最初の画面は日報。未確認のお知らせがある間だけ、お知らせを最初に開く */
+  if(!S.tab && !isHq() && tabs.some(t=>t[0]==="daily")){
+    if(S.notices===undefined || S.noticeReads===undefined){ app.innerHTML = shell(`<div class="center"><div class="muted">読み込み中…</div></div>`); return; }
+    S.tab = unreadNotices().length ? "news" : "daily";
+  }
   if(!S.tab || !tabs.some(t=>t[0]===S.tab)) S.tab = tabs[0][0];
   if(S.tab==="daily" && S._dayKey !== S.date){ S._dayKey=S.date; loadDay(); }
   if(["month","reports","collect","receipt","pl","sales"].includes(S.tab)) subscribeMonth();
@@ -1374,32 +1382,117 @@ async function printAllRec(){
   if(list.length) printTreatmentRecords(list);
 }
 /* ----- お知らせタブ（同意書の期限通知・本部からのお知らせ） ----- */
+const NOTICE_FILE_MAX = 5*1024*1024, NOTICE_CHUNK = 700000;
+const noticeExpired = n => !!n.expiresAt && n.expiresAt < ymd(new Date());
+const noticeReadOf = (nid, uid) => (S.noticeReads||{})[`${nid}_${uid}`];
+/* 確認の対象：施術者と管理者（本部・停止中・アカウント未接続の人は含めない） */
+const noticeTargets = () => staffList().filter(m=>m.active!==false && !m.placeholder);
+const fmtAt = iso => { const d=new Date(iso); return isNaN(d) ? "" : `${d.getMonth()+1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const safeUrl = u => /^https?:\/\//i.test(String(u||"").trim()) ? String(u).trim() : "";
+/* 本文中のURLをリンクにする */
+const linkify = t => esc(t||"").replace(/https?:\/\/[^\s<>"']+/g, u=>`<a href="${u}" target="_blank" rel="noopener" style="color:var(--blue);word-break:break-all">${u}</a>`);
+const unreadNotices = () => Object.entries(S.notices||{}).filter(([id,n])=>!noticeExpired(n) && !noticeReadOf(id,S.uid));
 function noticesHtml(){
-  const list = Object.entries(S.notices||{}).map(([id,n])=>({id,...n}))
-    .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+  const hq = isHq();
+  let list = Object.entries(S.notices||{}).map(([id,n])=>({id,...n, _exp:noticeExpired(n), _read: hq?null:noticeReadOf(id,S.uid)}));
+  if(!hq) list = list.filter(n=>!n._exp);
+  /* 本部：表示中→表示終了。施術者・管理者：未確認が上、確認済みは下。どちらも新しい順 */
+  list.sort((a,b)=> (hq ? (a._exp-b._exp) : ((!!a._read)-(!!b._read))) || String(b.createdAt).localeCompare(String(a.createdAt)));
   if(!list.length) return `<div class="card muted">お知らせはまだありません</div>`;
-  return `<div class="card"><ul class="list flat">${list.map(n=>`<li style="align-items:flex-start">
-      <div class="grow" style="min-width:0"><b style="font-size:15px">${n.important?'<span class="badge" style="background:#d35400;color:#fff">重要</span> ':""}${esc(n.title||"")}</b>${n.body?`<div class="muted" style="font-size:13px;margin-top:2px;white-space:pre-wrap;line-height:1.6">${esc(n.body)}</div>`:""}</div>
-      <span class="muted" style="font-size:12px;white-space:nowrap">${esc(String(n.createdAt||"").slice(0,10))}</span>
-      ${isAdmin()?`<button class="btn sm ghost danger" data-delnotice="${n.id}">削除</button>`:""}
-    </li>`).join("")}</ul></div>`;
+  const targets = hq ? noticeTargets() : [];
+  const unread = hq ? 0 : list.filter(n=>!n._read).length;
+  /* 施術者・管理者：未確認だけを表示。確認済みは「過去のお知らせ」を押すと出る */
+  const pastN = hq ? 0 : list.length-unread;
+  if(!hq) list = list.filter(n=> S.nPast ? !!n._read : !n._read);
+  const pastBtn = pastN ? `<div style="text-align:center;margin:10px 0 2px"><button class="btn sm ghost" data-npast="1">${S.nPast?"未確認のお知らせに戻る":`過去のお知らせ（${pastN}件）`}</button></div>` : "";
+  if(!hq && !S.nPast && !unread) return `<div class="card muted">未確認のお知らせはありません</div>${pastBtn}`;
+  if(!hq && S.nPast && !list.length){ S.nPast=false; return noticesHtml(); }
+  return `${!hq && S.nPast?`<div class="muted" style="font-size:13px;margin:0 0 8px">過去のお知らせ（確認済み）</div>`:""}${!hq && !S.nPast && unread?`<div class="banner" style="border-radius:12px;margin-bottom:10px">まだ確認していないお知らせが ${unread} 件あります。読んだら「確認しました」を押してください。</div>`:""}
+  <div class="card"><ul class="list flat">${list.map(n=>{
+    const dim = hq && n._exp;
+    const done = hq ? targets.filter(m=>noticeReadOf(n.id,m.id)) : [];
+    const open = hq && S.nrOpen===n.id;
+    const url = safeUrl(n.link);
+    return `<li style="align-items:flex-start;flex-wrap:wrap;border-bottom:1px solid #e3e6ea;${dim?"opacity:.6":""}">
+      <div class="grow" style="min-width:0"><b style="font-size:15px">${!hq&&!n._read?'<span class="badge" style="background:var(--blue);color:#fff">未確認</span> ':""}${n.important?'<span class="badge" style="background:#d35400;color:#fff">重要</span> ':""}${hq&&n._exp?'<span class="badge">表示終了</span> ':""}${esc(n.title||"")}</b>
+        ${n.body?`<div class="muted" style="font-size:13px;margin-top:2px;white-space:pre-wrap;line-height:1.6">${linkify(n.body)}</div>`:""}
+        ${url||n.file?`<div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+          ${url?`<a class="btn sm ghost" href="${esc(url)}" target="_blank" rel="noopener" style="text-decoration:none">🔗 ${esc(n.linkLabel||"リンクを開く")}</a>`:""}
+          ${n.file?`<button class="btn sm ghost" data-noticefile="${n.id}">📄 ${esc(n.file.name||"PDF")}</button>`:""}</div>`:""}
+        <div class="muted" style="font-size:11px;margin-top:6px">${esc(String(n.createdAt||"").slice(0,10))}${n.expiresAt?`　表示期限：${esc(n.expiresAt)}`:(hq?"　表示期限：なし":"")}</div>
+      </div>
+      ${hq?`<button class="btn sm ghost danger" data-delnotice="${n.id}">削除</button>`:""}
+      <div style="flex:0 0 100%;margin-top:8px">${hq
+        ? `<button class="btn sm ${done.length===targets.length&&targets.length?"":"ghost"}" data-nropen="${n.id}">確認 ${done.length} / ${targets.length} 人 ${open?"▲":"▼"}</button>
+           ${open?`<div style="margin-top:8px;font-size:13px;line-height:1.9">
+             <div><b style="color:var(--warn)">未確認（${targets.length-done.length}人）</b>：${targets.filter(m=>!noticeReadOf(n.id,m.id)).map(m=>esc(m.name)).join("、")||"なし"}</div>
+             <div><b style="color:var(--ok)">確認済み（${done.length}人）</b>${done.length?`<ul style="margin:2px 0 0;padding-left:18px">${done.map(m=>`<li style="display:list-item;padding:0;border:0">${esc(m.name)} <span class="muted" style="font-size:12px">${fmtAt(noticeReadOf(n.id,m.id).at)}</span></li>`).join("")}</ul>`:"：なし"}</div></div>`:""}`
+        : (n._read ? `<span class="badge ok">確認済み　${fmtAt(n._read.at)}</span>` : `<button class="btn sm pri" data-noticeread="${n.id}">確認しました</button>`)}</div>
+    </li>`; }).join("")}</ul></div>${pastBtn}`;
+}
+async function markNoticeRead(nid){
+  if(isHq() || !S.notices?.[nid]) return;
+  await safeWrite(()=>S.db.collection("noticeReads").doc(`${nid}_${S.uid}`).set({noticeId:nid, uid:S.uid, name:S.me?.name||"", at:new Date().toISOString()}), "確認しました");
+}
+async function openNoticeFile(nid){
+  const f=S.notices?.[nid]?.file; if(!f) return;
+  toast("PDFを読み込んでいます…");
+  try{
+    const parts=[]; for(let i=0;i<(f.chunks||0);i++){ const d=await S.db.collection("noticeFiles").doc(`${nid}_${i}`).get(); if(!d.exists) throw new Error("missing"); parts.push(d.data().data); }
+    const bin=atob(parts.join("")); const u8=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) u8[i]=bin.charCodeAt(i);
+    const url=URL.createObjectURL(new Blob([u8],{type:"application/pdf"}));
+    const a=document.createElement("a"); a.href=url; a.target="_blank"; a.rel="noopener"; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 5*60*1000);
+  }catch(e){ console.error(e); toast("PDFを開けませんでした"); }
+}
+async function deleteNotice(nid){
+  const n=S.notices?.[nid]; if(!n || !isHq()) return;
+  const ok=await modal({title:"このお知らせを削除しますか？", body:"確認の記録と添付のPDFも一緒に消えます。", ok:"削除する"}); if(!ok) return;
+  const okd = await safeWrite(async ()=>{
+    for(let i=0;i<(n.file?.chunks||0);i++) await S.db.collection("noticeFiles").doc(`${nid}_${i}`).delete();
+    for(const k of Object.keys(S.noticeReads||{})) if(S.noticeReads[k].noticeId===nid) await S.db.collection("noticeReads").doc(k).delete();
+    await S.db.collection("notices").doc(nid).delete();
+  }, "削除しました");
+  return okd;
 }
 function newsView(){
   const alerts = consentAlertsHtml();
   return `<div class="row" style="justify-content:space-between;align-items:center;margin:4px 0 8px">
-      <h3 style="margin:0">本部からのお知らせ</h3>${isAdmin()?'<button class="btn sm pri" data-newnotice="1">お知らせを書く</button>':""}</div>
+      <h3 style="margin:0">本部からのお知らせ</h3>${isHq()?'<button class="btn sm pri" data-newnotice="1">お知らせを書く</button>':""}</div>
     ${noticesHtml()}
     ${renewalWaitingHtml()}<h3 style="margin:16px 0 8px">同意書の期限通知</h3>
     ${alerts || '<div class="card muted">期限が近い同意書はありません</div>'}`;
 }
 async function openNoticeForm(){
+  if(!isHq()) return;
+  const d=new Date(); d.setDate(d.getDate()+30);
   const v = await formModal("お知らせを書く", `
     <label class="f">タイトル *</label><input class="inp w" name="title">
     <label class="f">本文</label><textarea class="inp w" name="body" rows="5"></textarea>
-    <label class="ck" style="margin-top:8px"><input type="checkbox" name="important"> 重要として表示</label>`, "投稿");
+    <label class="f">リンク（任意）</label><input class="inp w" name="link" type="url" inputmode="url" placeholder="https://…">
+    <label class="f">PDFを添付（任意・5MBまで）</label><input class="inp w" name="file" type="file" accept="application/pdf,.pdf">
+    <label class="f">表示期限</label><input class="inp w" name="expiresAt" type="date" value="${ymd(d)}" min="${ymd(new Date())}">
+    <p class="muted" style="font-size:12px;margin:4px 0 0">この日を過ぎると、施術者・管理者の画面から消えます。空にすると、期限なしでずっと表示します。</p>
+    <label class="ck" style="margin-top:10px"><input type="checkbox" name="important"> 重要として表示</label>`, "投稿");
   if(!v) return;
   if(!v.title){ toast("タイトルを入力してください"); return; }
-  await safeWrite(()=>S.db.collection("notices").doc(rid()).set({title:v.title, body:v.body||"", important:!!v.important, createdAt:new Date().toISOString(), createdBy:S.uid}), "お知らせを投稿しました");
+  if(v.link && !safeUrl(v.link)){ toast("リンクは https:// から始まるURLを入れてください"); return; }
+  const f = v.file && v.file.size ? v.file : null;
+  if(f){
+    if(!/\.pdf$/i.test(f.name) && f.type!=="application/pdf"){ toast("添付できるのはPDFだけです"); return; }
+    if(f.size > NOTICE_FILE_MAX){ toast("PDFが大きすぎます（5MBまで）"); return; }
+  }
+  const id=rid(); let file=null;
+  if(f){
+    toast("PDFを保存しています…");
+    let b64; try{ b64 = await new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(String(r.result).split(",")[1]||""); r.onerror=rej; r.readAsDataURL(f); }); }
+    catch(e){ toast("PDFを読み込めませんでした"); return; }
+    const n=Math.ceil(b64.length/NOTICE_CHUNK);
+    const okf = await safeWrite(async ()=>{ for(let i=0;i<n;i++) await S.db.collection("noticeFiles").doc(`${id}_${i}`).set({noticeId:id, i, data:b64.slice(i*NOTICE_CHUNK,(i+1)*NOTICE_CHUNK)}); });
+    if(!okf) return;
+    file={name:f.name, size:f.size, chunks:n};
+  }
+  await safeWrite(()=>S.db.collection("notices").doc(id).set({title:v.title, body:v.body||"", important:!!v.important, link:safeUrl(v.link), expiresAt:v.expiresAt||"", ...(file?{file}:{}), createdAt:new Date().toISOString(), createdBy:S.uid, createdByName:S.me?.name||""}), "お知らせを投稿しました");
 }
 /* ----- 報告後の励ましメッセージ（AIなし・ランダムに1つ） ----- */
 const CHEER_MSGS = [
@@ -2589,7 +2682,11 @@ document.addEventListener("click", async e=>{
   if(ds.newclinic){ editClinic(null); return; }
   if(ds.editclinic){ editClinic(ds.editclinic); return; }
   if(ds.delclinic){ const ok=await modal({title:"この医療機関を削除しますか？", body:"患者に紐づいている場合は、患者ごとに選び直してください。", ok:"削除する"}); if(ok) await safeWrite(()=>S.db.collection("clinics").doc(ds.delclinic).delete(), "削除しました"); return; }
-  if(ds.delnotice){ const ok=await modal({title:"このお知らせを削除しますか？", body:"", ok:"削除する"}); if(ok) await safeWrite(()=>S.db.collection("notices").doc(ds.delnotice).delete(), "削除しました"); return; }
+  if(ds.delnotice){ deleteNotice(ds.delnotice); return; }
+  if(ds.npast){ S.nPast=!S.nPast; render(); return; }
+  if(ds.noticeread){ markNoticeRead(ds.noticeread); return; }
+  if(ds.noticefile){ openNoticeFile(ds.noticefile); return; }
+  if(ds.nropen){ const y=window.scrollY; S.nrOpen = S.nrOpen===ds.nropen ? null : ds.nropen; render(); window.scrollTo(0,y); return; }
   if(ds.viewstaff){ S.monthStaff=ds.viewstaff; S.tab="month"; render(); window.scrollTo(0,0); return; }
   if(ds.rcconfirm){ confirmReceipts(); return; }
   if(ds.slipprint){ printSlips(ds.slipprint); return; }

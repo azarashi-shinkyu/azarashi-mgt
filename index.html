@@ -2758,7 +2758,12 @@ document.addEventListener("change", async e=>{
     if(!isHq()) return;
     const id=t.dataset.role;
     if(id===S.uid && t.value!=="hq"){ const ok=await modal({title:"自分を本部から外しますか？", body:"外すと、自分では本部に戻せなくなります。", ok:"外す", danger:true}); if(!ok){ render(); return; } }
-    await setRole(id, t.value, "役割を変更しました"); return;
+    /* 役割を変えると一覧の並びが変わるので、変えた行が画面の同じ位置に残るようにスクロールを合わせる */
+    const top0 = t.closest("li")?.getBoundingClientRect().top;
+    await setRole(id, t.value, "役割を変更しました"); render();
+    const li1 = document.querySelector(`#memList > li[data-memid="${id}"]`);
+    if(li1 && top0!=null) window.scrollBy(0, li1.getBoundingClientRect().top - top0);
+    return;
   }
   if(t.dataset.merge){
     const from=t.dataset.merge, to=t.value; if(!to) return;

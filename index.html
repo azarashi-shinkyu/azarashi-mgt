@@ -268,7 +268,7 @@ const LOCAL_OWNER = !(window.__STAFF__||window.__SALES__||window.__ADMIN__);
 const isLegacySalesId = id => !!S.members?.[id]?.sales && (S.admins||[]).includes(id) && !(S.roles?.hq||[]).includes(id);
 const isHqId = id => isOwnerId(id) || (S.roles?.hq||[]).includes(id) || isLegacySalesId(id);
 const isHq = () => isHqId(S.uid);
-const HQ_TABS = [["collect","報告回収"],["month","月間確認"],["receipt","レセプト"],["pl","売上・PL"],["sales","営業"],["settings","設定"]];
+const HQ_TABS = [["collect","報告回収"],["month","実績"],["receipt","レセプト"],["pl","売上・PL"],["sales","営業"],["settings","設定"]];
 const HQ_ALL = HQ_TABS.map(t=>t[0]);
 const hqPermsOf = id => isOwnerId(id) ? HQ_ALL : (Array.isArray(S.roles?.hqPerms?.[id]) ? S.roles.hqPerms[id] : HQ_ALL);
 const hqHomeOf = id => S.roles?.hqHome?.[id] || (isLegacySalesId(id) ? "sales" : "");
@@ -449,8 +449,8 @@ function render(){
   startAdminData(); migrateLegacySales();
 
   const tabs = isAdmin()
-    ? [["collect","報告回収"],["news","お知らせ"],["month","月間確認"],["receipt","レセプト"],["pl","売上・PL"],["sales","営業"],["patients","施設・患者"],["memo","メモ"],["settings","設定"]]
-    : [["news","お知らせ"],["daily","日報"],["month","月間確認"],["patients","施設・患者"],["memo","メモ"]];
+    ? [["collect","報告回収"],["news","お知らせ"],["month","実績"],["receipt","レセプト"],["pl","売上・PL"],["sales","営業"],["patients","施設・患者"],["memo","メモ"],["settings","設定"]]
+    : [["news","お知らせ"],["daily","日報"],["month","実績"],["patients","施設・患者"],["memo","メモ"]];
   if(storeScoped()){ const rest=tabs.filter(t=>!["news","collect","receipt","sales"].includes(t[0])).map(t=>t[0]==="pl"?["pl","売上"]:t); tabs.length=0; tabs.push(["news","お知らせ"],["daily","日報"],["collect","報告回収"],...rest); }
   if(isHq() && !S.isOwner){ const pm=hqPermsOf(S.uid); for(let i=tabs.length-1;i>=0;i--) if(HQ_ALL.includes(tabs[i][0]) && !pm.includes(tabs[i][0])) tabs.splice(i,1);
     const h=hqHomeOf(S.uid); const i=tabs.findIndex(t=>t[0]===h); if(i>0) tabs.unshift(tabs.splice(i,1)[0]); }
@@ -606,7 +606,7 @@ function dailyView(){
 function sendBar(){
   const can = S.sel.size>0 && (!S.loadedReport || S.dirty) && !S.sending;
   const label = S.loadedReport ? (S.dirty?"修正して再報告する":"報告済み") : "報告する";
-  const clearBtn = S.loadedReport && !S.dirty ? `<button class="btn sm danger" id="cancelReport">この日の報告を取り消す</button>` : `<span class="muted">${S.sel.size}名 選択中</span>`;
+  const clearBtn = `<span class="muted">${S.sel.size}名 選択中</span>`;
   return `<div class="sendbar"><div class="in">${clearBtn}<button class="btn pri" id="send" ${can?"":"disabled"}>${S.sending?"送信中…":label}</button></div></div>`;
 }
 async function sendReport(){
@@ -664,17 +664,7 @@ function monthView(){
       const cls=(w===0?"sun":w===6?"sat":"");
       return `<td class="${cls} ${v?"hit":""} ${v&&showNames?"multi":""}">${v?(showNames?esc(v.map(initials).join("")):"●"):""}</td>`; }).join("")}<td class="tot">${cnt}</td></tr>`;
   }
-  const conf = S.monthConfirms[sid] || {};
-  const confirmBox = sid==="all" ? "" : `
-    <div class="confirm">
-      <strong style="color:var(--blue-d)">${jpMonth(S.month)}の確認</strong>
-      <span class="badge ${conf.staffOk?"ok":"warn"}">施術者 ${conf.staffOk?"本部に報告済 "+hhmm(conf.staffAt):"未報告"}</span>
-      <span style="margin-left:auto"></span>
-      ${(!isAdmin() || (storeScoped() && sid===S.uid)) ? (conf.staffOk || ym(new Date())>S.month
-          ? `<button class="btn sm ${conf.staffOk?"ghost":"pri"}" data-confirm="staff">${conf.staffOk?"本部への報告を取り消す":"本部に報告"}</button>`
-          : `<span class="muted" style="font-size:12px">${(()=>{const [yy,mm]=addMonth(S.month,1).split("-");return Number(mm)+"月1日";})()}から報告できます</span><button class="btn sm pri" disabled>本部に報告</button>`)
-                   : ""}
-    </div>`;
+  /* 月ごとの「本部に報告」は廃止。日報をそのまま正として扱う */
 
   const staffSel = isAdmin() ? `<select class="inp" id="monthStaff">
       ${staff.map(s=>`<option value="${s.id}" ${sid===s.id?"selected":""}>${esc(s.name)}</option>`).join("")}
@@ -695,7 +685,6 @@ function monthView(){
     <div class="stat"><div class="k">患者数</div><div class="v">${md.rows.length}<small>名</small></div></div>
     <div class="stat"><div class="k">${showNames?"報告日数（延べ）":"施術日数"}</div><div class="v">${md.workDays}<small>日</small></div></div>
   </div>
-  ${confirmBox}
   ${!S.monthLoaded ? `<div class="empty">読み込み中…</div>` : md.rows.length ? `
   <div class="mx-wrap"><table class="mx">
     <thead><tr><th class="nm">患者名</th>${dows.map((w,i)=>`<th class="${w===0?"sun":w===6?"sat":""}">${i+1}<small>${WD[w]}</small></th>`).join("")}<th class="tot">計</th></tr></thead>
@@ -1052,22 +1041,22 @@ function collectView(){
   const staff = scopeStaff(staffList());
   const groups = storeScoped() ? storeList().filter(s=>s.id===S.me?.storeId).map(s=>({id:s.id, s})) : [...storeList().map(s=>({id:s.id, s})), {id:"", s:{name:"店舗未設定"}}];
   const sum = sid => { const md=monthData(sid); return md; };
-  const all = staff.length; const sent = staff.filter(s=>S.monthConfirms[s.id]?.staffOk).length; const got = staff.filter(s=>S.monthConfirms[s.id]?.adminOk).length;
+  const all = staff.length; const mds = staff.map(m=>monthData(m.id));
+  const totalN = mds.reduce((a,d)=>a+d.total,0), totalDays = mds.reduce((a,d)=>a+d.workDays,0);
   return `
   ${monthBar()}
   <div class="stats">
     <div class="stat"><div class="k">施術者</div><div class="v">${all}<small>名</small></div></div>
-    <div class="stat"><div class="k">本部へ報告済み</div><div class="v">${sent}<small>/ ${all}</small></div></div>
-    <div class="stat"><div class="k">未報告</div><div class="v">${all-sent}<small>名</small></div></div>
+    <div class="stat"><div class="k">施術件数</div><div class="v">${totalN}<small>件</small></div></div>
+    <div class="stat"><div class="k">報告日数（延べ）</div><div class="v">${totalDays}<small>日</small></div></div>
   </div>
   ${storeScoped()&&!groups.length?`<section class="card"><div class="muted">担当の店舗が設定されていません。本部に、設定 ▸ メンバーで店舗を割り当ててもらってください。</div></section>`:""}
   ${groups.map(g=>{
     const ss = staff.filter(m=>(m.storeId||"")===g.id);
     if(!ss.length && g.id==="") return "";
     return `<section class="card"><h2>${esc(g.s.name)}${g.s.managerName?` <span class="muted" style="font-weight:400">管理者：${esc(g.s.managerName)}</span>`:""}</h2>
-      ${ss.length?`<ul class="list">${ss.map(m=>{ const md=sum(m.id); const c=S.monthConfirms[m.id]||{};
+      ${ss.length?`<ul class="list">${ss.map(m=>{ const md=sum(m.id);
         return `<li><div class="grow"><b>${esc(m.name)}</b><div class="muted" style="font-size:12px">${md.total}件・患者${md.rows.length}名・${md.workDays}日</div></div>
-          <span class="badge ${c.staffOk?"ok":"warn"}">${c.staffOk?"報告済 "+hhmm(c.staffAt):"未報告"}</span>
           <button class="btn sm ghost" data-viewstaff="${m.id}">表</button></li>`; }).join("")}</ul>`
         : `<div class="muted">この店舗の施術者はまだいません。設定 ▸ メンバーで店舗を割り当ててください。</div>`}
     </section>`; }).join("")}
@@ -1467,7 +1456,6 @@ async function openNoticeForm(editId){
   if(!isHq()) return;
   const cur = editId ? S.notices?.[editId] : null; if(editId && !cur) return;
   const d=new Date(); d.setDate(d.getDate()+30);
-  const reads = editId ? Object.keys(S.noticeReads||{}).filter(k=>S.noticeReads[k].noticeId===editId) : [];
   const v = await formModal(cur?"お知らせを編集":"お知らせを書く", `
     <label class="f">タイトル *</label><input class="inp w" name="title" value="${esc(cur?.title||"")}">
     <label class="f">本文</label><textarea class="inp w" name="body" rows="5">${esc(cur?.body||"")}</textarea>
@@ -1479,8 +1467,7 @@ async function openNoticeForm(editId){
     <label class="ck" style="margin-top:6px"><input type="checkbox" name="rmfile"> いまの添付を外す</label>`:""}
     <label class="f">表示期限</label><input class="inp w" name="expiresAt" type="date" value="${cur ? esc(cur.expiresAt||"") : ymd(d)}">
     <p class="muted" style="font-size:12px;margin:4px 0 0">この日を過ぎると、施術者・管理者の画面から消えます。空にすると、期限なしでずっと表示します。</p>
-    <label class="ck" style="margin-top:10px"><input type="checkbox" name="important" ${cur?.important?"checked":""}> 重要として表示</label>
-    ${cur && reads.length?`<label class="ck" style="margin-top:10px"><input type="checkbox" name="reset"> 確認をやり直してもらう（確認済みの ${reads.length} 人を未確認に戻す）</label>`:""}`, cur?"保存":"投稿");
+    <label class="ck" style="margin-top:10px"><input type="checkbox" name="important" ${cur?.important?"checked":""}> 重要として表示</label>`, cur?"保存":"投稿");
   if(!v) return;
   if(!v.title){ toast("タイトルを入力してください"); return; }
   if(v.link && !safeUrl(v.link)){ toast("リンクは https:// から始まるURLを入れてください"); return; }
@@ -1505,7 +1492,6 @@ async function openNoticeForm(editId){
   }
   const base = {title:v.title, body:v.body||"", important:!!v.important, link:safeUrl(v.link), expiresAt:v.expiresAt||"", file:file||null};
   if(cur){
-    if(v.reset && !(await safeWrite(async ()=>{ for(const k of reads) await S.db.collection("noticeReads").doc(k).delete(); }))) return;
     await safeWrite(()=>S.db.collection("notices").doc(id).update({...base, updatedAt:new Date().toISOString(), updatedBy:S.uid}), "お知らせを保存しました");
   } else {
     await safeWrite(()=>S.db.collection("notices").doc(id).set({...base, createdAt:new Date().toISOString(), createdBy:S.uid, createdByName:S.me?.name||""}), "お知らせを投稿しました");
@@ -2786,7 +2772,7 @@ document.addEventListener("change", async e=>{
   if(t.dataset.merge){
     const from=t.dataset.merge, to=t.value; if(!to) return;
     const fm=S.members[from], tm=S.members[to];
-    const ok=await modal({title:`「${fm.name}」の記録を ${tm.name} さんのアカウントに移しますか？`, body:"これまでの日報と本部への報告がすべて移ります。", ok:"移す"});
+    const ok=await modal({title:`「${fm.name}」の記録を ${tm.name} さんのアカウントに移しますか？`, body:"これまでの日報がすべて移ります。", ok:"移す"});
     if(!ok){ render(); return; }
     await mergeStaff(from, to); return;
   }

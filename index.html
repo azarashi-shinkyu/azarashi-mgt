@@ -910,7 +910,7 @@ function membersView(){
     <p class="muted" style="margin-top:8px">スタッフのログイン用アカウントはここで発行します。${isHq()?"左の「≡」をつかんで上下に動かすと、並び順を入れ替えられます。管理者・本部にする人は右の欄で切り替えてください。本部の人は「権限」で、使えるタブを選べます。":"役割を変えられるのは本部だけです。"}</p>
     <ul class="list" id="memList">${all.map(m=>`<li data-memid="${m.id}" style="flex-wrap:wrap">${isHq()?`<span data-memdrag="1" title="つかんで上下に動かすと並び順が変わります" style="cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;color:#9aa3b5;font-size:20px;line-height:1;padding:8px 10px 8px 2px;margin-left:-4px">≡</span>`:""}<div class="grow" style="min-width:140px"><b style="${m.active===false?"text-decoration:line-through;color:#999":""}">${esc(m.name)}</b>${m.id===S.uid?' <span class="muted">（自分）</span>':""}${m.active===false?' <span class="badge warn">停止中</span>':""}${m.email?`<div class="muted" style="font-size:11px">${esc(m.email)}</div>`:""}</div>
       ${m.placeholder
-        ? `<span class="badge warn">アカウント未接続</span>${isHq()?`<select class="inp" data-merge="${m.id}" style="padding:5px 8px;font-size:13px"><option value="">本人のアカウントとつなぐ…</option>${real.filter(r=>!isAdminId(r.id)).map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("")}</select>`:""}`
+        ? `<span class="badge ${isAdminId(m.id)?"info":"ok"}">${isAdminId(m.id)?"管理者":"施術者"}</span><span class="badge warn">アカウント未接続</span>${m.storeId&&S.stores?.[m.storeId]?`<span class="muted" style="font-size:12px">${esc(S.stores[m.storeId].name)}</span>`:""}${isHq()?`<select class="inp" data-merge="${m.id}" style="padding:5px 8px;font-size:13px"><option value="">本人のアカウントとつなぐ…</option>${real.filter(r=>!isAdminId(r.id)).map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("")}</select>`:""}`
         : isOwnerId(m.id) ? `<span class="badge info">本部</span>`
         : isHq() ? `<select class="inp" data-role="${m.id}" style="padding:5px 8px;font-size:13px"><option value="staff" ${!isAdminId(m.id)?"selected":""}>施術者</option><option value="admin" ${isAdminId(m.id)&&!isHqId(m.id)?"selected":""}>管理者</option><option value="hq" ${isHqId(m.id)?"selected":""}>本部</option></select>${isHqId(m.id)?`<button class="btn sm ghost" data-hqperm="${m.id}">権限</button>`:""}`
         : `<span class="badge ${isAdminId(m.id)?"info":"ok"}">${isHqId(m.id)?"本部":isAdminId(m.id)?"管理者":"施術者"}</span>`}
@@ -930,6 +930,9 @@ async function mergeStaff(from, to){
       await S.db.collection("reports").doc(d.id).delete(); }
     const cs = await S.db.collection("confirms").where("staffId","==",from).get();
     for(const d of cs.docs){ const v=d.data(); const ref=S.db.collection("confirms").doc(`${to}_${v.month}`); const cur=await ref.get(); if(!cur.exists) await ref.set({...v, staffId:to}); await S.db.collection("confirms").doc(d.id).delete(); }
+    const rcs = await S.db.collection("receipts").where("staffId","==",from).get();
+    for(const d of rcs.docs) await S.db.collection("receipts").doc(d.id).update({staffId:to});
+    if((S.admins||[]).includes(from)){ const r={...(S.roles||{})}; const ad=new Set((r.admins||[]).filter(x=>x!==from)); if(!isHqId(to)) ad.add(to); await S.db.doc("config/roles").set({...r, owner:r.owner||S.uid, admins:[...ad]}); }
     await S.db.collection("members").doc(from).delete();
     S._subMonth=null; toast(`${reps.size}日分の日報を移しました`); render();
   }catch(e){ console.error(e); toast("移せませんでした（"+(e?.code||"エラー")+"）"); }
@@ -2364,6 +2367,7 @@ function formModal(title, html, ok="保存", wide=false){
     document.body.appendChild(bg);
     const form=bg.querySelector("form");
     if(form.querySelector('[name="contactRole"]') || form.querySelector('[name="sei"]')) bindFacFormatters(form);
+    { const nm=form.querySelector('[data-nomail]'), mf=form.querySelector('[data-mailfields]'), nt=form.querySelector('[data-nomailnote]'); if(nm&&mf){ const up=()=>{ mf.style.display=nm.checked?"none":""; if(nt) nt.style.display=nm.checked?"":"none"; const sb=form.querySelector('button[type="submit"]'); if(sb) sb.textContent=nm.checked?"登録する":"発行する"; }; nm.addEventListener("change",up); up(); } }
     { const rl=form.querySelector('select[name="role"]'), sf=form.querySelector('[data-storefield]'); if(rl&&sf){ const up=()=>{ sf.style.display = rl.value==="hq" ? "none" : ""; }; rl.addEventListener("change",up); up(); } }
     const close=v=>{ bg.remove(); res(v); };
     form.addEventListener("submit",e=>{ e.preventDefault(); const fd=new FormData(form); const o={}; for(const [k,v] of fd.entries()) o[k]=typeof v==="string"?v.trim():v; close(o); });
@@ -2543,14 +2547,29 @@ async function issueAccount(){
   const pw = genPass();
   const v = await formModal("アカウントを発行", `
     <label class="f">名前 *</label><input class="inp w" name="name" placeholder="例：坂本 隼人">
+    <label class="ck" style="margin-top:8px"><input type="checkbox" name="noMail" data-nomail="1"> メールアドレスはあとで作る（名前だけ先に登録する）</label>
+    <div data-mailfields="1">
     <label class="f">メールアドレス（ログインID） *</label><input class="inp w" name="email" type="email" placeholder="例：sakamoto@example.com">
     <label class="f">初期パスワード（6桁の数字）</label><input class="inp w" name="password" value="${pw}" style="font-family:ui-monospace,monospace;letter-spacing:.05em">
+    </div>
+    <p class="muted" data-nomailnote="1" style="font-size:12px;display:none">名前だけを登録します。この人はまだログインできません。日報の取り込みやレセプトには使えます。メールアドレスができたら、あらためてアカウントを発行し、メンバーの一覧で「本人のアカウントとつなぐ」を選ぶと、記録がそのまま引き継がれます。</p>
     <div class="fgrid">
       <div><label class="f">役割</label><select class="inp w" name="role"><option value="staff">施術者</option>${isHq()?`<option value="admin">管理者</option><option value="hq">本部</option>`:""}</select></div>
       <div data-storefield="1"><label class="f">店舗</label><select class="inp w" name="storeId"><option value="">未設定</option>${storeList().map(st=>`<option value="${st.id}">${esc(st.name)}</option>`).join("")}</select></div>
     </div>
     <p class="muted" style="font-size:12px">発行後、このメールアドレスと初期パスワードを本人に伝えてください。本人はログイン後「パスワード再設定」で自分のパスワードに変えられます。</p>`, "発行する");
   if(!v) return;
+  if(v.noMail){
+    if(!v.name){ toast("名前を入力してください"); return; }
+    if(v.role==="hq"){ toast("本部は、メールアドレスのあるアカウントで登録してください"); return; }
+    const id="p-"+rid();
+    const okp = await safeWrite(()=>S.db.collection("members").doc(id).set({name:v.name, storeId:v.storeId||"", active:true, placeholder:true, createdAt:new Date().toISOString(), createdBy:S.uid}));
+    if(!okp) return;
+    if(v.role==="admin" && isHq()){ await setRole(id, "admin", "");
+      /* その店舗の「管理者の名前」が空なら、この人の名前を入れておく（レセプトの施術証明欄に出る名前） */
+      const st=S.stores?.[v.storeId]; if(v.storeId && st && !st.managerName) await safeWrite(()=>S.db.collection("stores").doc(v.storeId).update({managerName:v.name})); }
+    toast(`${v.name} さんを登録しました（アカウント未接続）`); render(); return;
+  }
   if(!v.name || !v.email){ toast("名前とメールアドレスを入力してください"); return; }
   if(!/^[0-9]{6}$/.test(v.password||"")){ toast("パスワードは6桁の数字にしてください"); return; }
   let newUid;
@@ -2653,7 +2672,7 @@ async function startReceiptImport(file){
   const month=data.month; const pts=data.patients;
   const exist=Object.entries(S.patients||{}).map(([id,p])=>({id,...p}));
   const cand = q => exist.filter(e=> pnameKey(e.name)===pnameKey(q.name) || (q.kana && e.kana && pnameKey(toHalfKana(e.kana))===pnameKey(toHalfKana(q.kana)) && (!e.birth || e.birth===q.birth)));
-  const staff=staffList().filter(m=>!m.placeholder);
+  const staff=staffList();
   const defStaff = staff.find(m=>pnameKey(m.name)===pnameKey(data.staffName))?.id || "";
   const rows = pts.map((q,i)=>{ const cs=cand(q); const sure=cs.filter(c=>!c.birth || c.birth===q.birth);
     const def = sure.length===1 ? sure[0].id : "new";
@@ -2667,7 +2686,7 @@ async function startReceiptImport(file){
   const v = await formModal(`${jpMonth(month)}のレセプトを取り込む`, `
     <p class="muted" style="font-size:13px;margin-top:0">${esc(data.store||"")}　患者 ${pts.length}名・延べ ${pts.reduce((a,q)=>a+(q.dates||[]).length,0)}日・合計 ${yen(sum("total"))}円（一部負担金 ${yen(sum("burden"))}円／請求額 ${yen(sum("claim"))}円）</p>
     <label class="f">施術者（この人の日報として登録します）*</label>
-    <select class="inp w" name="staff"><option value="">選んでください</option>${staff.map(m=>`<option value="${m.id}" ${m.id===defStaff?"selected":""}>${esc(m.name)}${m.storeId&&S.stores?.[m.storeId]?`（${esc(S.stores[m.storeId].name)}）`:""}</option>`).join("")}</select>
+    <select class="inp w" name="staff"><option value="">選んでください</option>${staff.map(m=>`<option value="${m.id}" ${m.id===defStaff?"selected":""}>${esc(m.name)}${m.storeId&&S.stores?.[m.storeId]?`（${esc(S.stores[m.storeId].name)}）`:""}${m.placeholder?"・アカウント未接続":""}</option>`).join("")}</select>
     ${defStaff?"":`<p style="color:var(--warn);font-size:12px;margin:4px 0 0">ファイルの施術者「${esc(data.staffName||"")}」と同じ名前のメンバーが見つかりません。選んでください。</p>`}
     <label class="f" style="margin-top:12px">患者ごとの登録のしかた</label>
     <div>${rows}</div>
